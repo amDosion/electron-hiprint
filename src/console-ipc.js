@@ -326,6 +326,7 @@ function handleSettingsSnapshot(event) {
     "rePrint",
     "bindHost",
     "exportDirectory",
+    "allowRemotePrintStatus",
   ];
   const snapshot = {};
   SETTINGS_SNAPSHOT_KEYS.forEach((key) => {

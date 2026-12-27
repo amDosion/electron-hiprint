@@ -219,6 +219,13 @@ const formItems = computed<FormItem[]>(() => [
       display: setTab.value === 'advancedSet',
     },
     {
+      label: '允许远程查询本会话打印状态',
+      prop: 'allowRemotePrintStatus',
+      is: FIELD_COMPONENTS.switch,
+      tips: '默认关闭；开启后中转端也只能查询当前授权连接自己下发的新版任务，不包含本机历史',
+      display: setTab.value === 'advancedSet',
+    },
+    {
       section: '共享导出',
       label: '启用共享导出目录',
       prop: 'exportDirectoryEnabled',

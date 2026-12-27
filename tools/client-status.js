@@ -1,6 +1,9 @@
 "use strict";
 
 const os = require("os");
+const { relayEndpoint } = require("../src/relay-session");
+const { FRAGMENT_CAPABILITY } = require("../src/fragment-assembler");
+const { BINARY_CAPABILITY } = require("../src/binary-transfer");
 
 function emitClientInfo(socket, deps) {
   const {
@@ -10,14 +13,27 @@ function emitClientInfo(socket, deps) {
     getMachineId,
     getExportCapability,
   } = deps;
-  address
+  const isTransit = socket === global.SOCKET_CLIENT;
+  const endpoint = isTransit ? relayEndpoint(socket) : socket;
+  return address
     .mac()
     .then((mac) => {
       const defaultPrinter = store.get("defaultPrinter", "");
       const bindHost = store.get("bindHost") || "127.0.0.1";
       const clientHost =
         bindHost === "0.0.0.0" || bindHost === "::" ? address.ip() : bindHost;
-      socket.emit("clientInfo", {
+      if (isTransit && !endpoint.active()) return;
+      const capabilities = { print: { enabled: true }, fileExport: getExportCapability() };
+      if (isTransit) {
+        capabilities.requestRouting = true;
+        capabilities.print.fragments = FRAGMENT_CAPABILITY;
+        capabilities.print.queueDeadlines = { queueMs: 45000, executionMs: 120000, status: true };
+        capabilities.print.status = { enabled: store.get("allowRemotePrintStatus") === true, requestRouting: true, ownership: "connection-requestId-v1", maxRequestIds: 20 };
+        capabilities.print.refresh = { enabled: true, requestRouting: true };
+        capabilities.binaryChunks = BINARY_CAPABILITY;
+        capabilities.fileExport = { ...capabilities.fileExport, event: "file.export", requestRouting: true };
+      }
+      endpoint.emit("clientInfo", {
         hostname: os.hostname(), // 主机名
         version: app.getVersion(), // 版本号
         platform: process.platform, // 平台
@@ -29,10 +45,8 @@ function emitClientInfo(socket, deps) {
         machineId: getMachineId(), // 客户端唯一id
         nickName: store.get("nickName"), // 客户端昵称
         defaultPrinter, // 客户端高级设置里的默认打印机
-        capabilities: {
-          print: { enabled: true },
-          fileExport: getExportCapability(),
-        },
+        ...(isTransit && { protocolVersions: [1, 2] }),
+        capabilities,
       });
     })
     .catch((err) => {

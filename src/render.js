@@ -11,6 +11,7 @@ const { store, getCurrentPrintStatusByName } = require("../tools/utils");
 const { formatPrinterStatus } = require("./printer-status");
 const { writePrintLog } = require("./print-log-writer");
 const { claimTask, socketFor } = require("./print-task-lease");
+const { binaryTransfers } = require("./binary-transfer");
 const { printOptions, submitNative } = require("./print-submit");
 const { resolvePrinterReadiness } = require("./printer-readiness-resolver");
 const {
@@ -237,13 +238,12 @@ async function capturePage(event, data) {
     );
     // 成功分支与失败分支(234)对齐空值守卫：截图期间本地 socket 瞬断时 socket 为 undefined，
     // 直接 emit 会抛 TypeError 并被误记为失败；守卫后静默跳过（无对端可收）。
-    socket &&
-      socket.emit("render-jpeg-success", {
-        msg: `获取 jpeg 成功`,
-        templateId: data.templateId,
-        buffer,
-        replyId: data.replyId,
-      });
+    if (socket) {
+      const body = await binaryTransfers.sendRender(socket, lease.payload, "render-jpeg", {
+        msg: `获取 jpeg 成功`, templateId: data.templateId, buffer, replyId: data.replyId,
+      }, lease);
+      if (lease.isAlive()) socket.emit("render-jpeg-success", body);
+    }
   } catch (error) {
     if (!lease.isAlive()) return;
     console.log(
@@ -251,11 +251,12 @@ async function capturePage(event, data) {
         data.templateId
       }】 获取 png 失败`,
     );
-    socket &&
+    if (socket && !error?.transferReported)
       socket.emit("render-jpeg-error", {
-        msg: `获取 png 失败`,
+        msg: error?.code ? String(error.message) : `获取 png 失败`,
         templateId: data.templateId,
         replyId: data.replyId,
+        ...(socket.v2 && error?.code && {code:error.code}),
       });
   } finally {
     if (lease.isAlive()) lease.complete();
@@ -291,7 +292,7 @@ async function printToPDF(event, data) {
         footerTemplate: printData.footerTemplate, // 页脚模板 (html)
         preferCSSPageSize: printData.preferCSSPageSize ?? false,
       })
-      .then((buffer) => {
+      .then(async (buffer) => {
         if (!lease.isAlive()) return;
         // 未打包调试模式下将pdf保存到桌面
         if (!app.isPackaged) {
@@ -306,15 +307,15 @@ async function printToPDF(event, data) {
         }
         // 成功分支与失败分支(295)对齐空值守卫：渲染期间 socket 瞬断时为 undefined，
         // 直接 emit 会抛 TypeError 并把成功误记为失败；守卫后静默跳过（无对端可收）。
-        socket &&
-          socket.emit("render-pdf-success", {
-            templateId: data.templateId,
-            buffer,
-            replyId: data.replyId,
-          });
+        if (socket) {
+          const body = await binaryTransfers.sendRender(socket, lease.payload, "render-pdf", {
+            templateId: data.templateId, buffer, replyId: data.replyId,
+          }, lease);
+          if (lease.isAlive()) socket.emit("render-pdf-success", body);
+        }
       });
   } catch (err) {
-    if (lease.isAlive()) lease.fail(err?.message || "PDF 导出失败");
+    if (lease.isAlive() && !err?.transferReported) lease.fail(err?.message || "PDF 导出失败", false, err?.code || "EXECUTION_FAILED");
   } finally {
     if (lease.isAlive()) lease.complete();
   }
@@ -335,7 +336,7 @@ async function printFun(event, reply) {
     templateId: lease.payload.templateId || reply.templateId,
   };
   if (!data.template && !data.html) data.html = reply.html;
-  const socket = socketFor(data);
+  const socket = socketFor(lease.payload);
   let printer = data.printer,
     status = "success",
     errorMessage = "";

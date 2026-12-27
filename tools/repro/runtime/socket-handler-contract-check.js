@@ -38,7 +38,9 @@ const checks = [
     /function bindPrintTaskHandler\(socket, clientType\)/.test(utilsJs) &&
       /bindPrintTaskHandler\(socket, "local"\)/.test(utilsJs) &&
       /bindPrintTaskHandler\(client, "transit"\)/.test(utilsJs) &&
-      /enqueuePrintTask\(data, socket\.id, "local"\)/.test(utilsJs),
+      /bindFragmentHandlers\(socket, "local"\)/.test(utilsJs) &&
+      /bindFragmentHandlers\(client, "transit"\)/.test(utilsJs) &&
+      count(/\.on\("printByFragments"/g) === 1,
   ),
   expect(
     "render-task-handlers-are-shared",
@@ -54,6 +56,8 @@ const checks = [
     /function bindFileExportHandler\(socket, label\)/.test(utilsJs) &&
       /function bindPrintStatusHandler\(socket, label\)/.test(utilsJs) &&
       count(/\.on\("file\.export"/g) === 1 &&
+      count(/\.on\("file\.export\.v1"/g) === 1 &&
+      count(/handleFileExportTask\(endpoint, data, \{/g) === 1 &&
       count(/\.on\("getPrintStatus"/g) === 1 &&
       /bindFileExportHandler\(socket, "插件端"\)/.test(utilsJs) &&
       /bindFileExportHandler\(client, "中转服务"\)/.test(utilsJs) &&

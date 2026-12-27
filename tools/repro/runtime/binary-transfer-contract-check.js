@@ -1,0 +1,83 @@
+"use strict";
+const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("node:path"),os=require("node:os"),crypto=require("node:crypto");
+const {createBinaryTransfers}=require("../../../src/binary-transfer");
+const {validateBinaryExportRequest,handleFileExportTask}=require("../../file-export");
+const rootParent=fs.realpathSync.native(os.tmpdir()),root=fs.mkdtempSync(path.join(rootParent,"hiprint-binary-contract-"));
+assert.equal(path.dirname(fs.realpathSync.native(root)),rootParent);
+const out=path.join(root,"out"),stage=path.join(root,"stage");fs.mkdirSync(out);fs.mkdirSync(stage);
+const config={enabled:true,path:out,allowedExtensions:[".pdf"],conflictPolicy:"fail",maxBytes:1000000};
+const digest=b=>crypto.createHash("sha256").update(b).digest("hex");
+const passed=[],mark=n=>passed.push(n);let time=0;
+const timers={map:new Map(),setTimeout(fn,ms){const t={fn,end:time+ms,unref(){}};this.map.set(t,t);return t;},clearTimeout(t){this.map.delete(t);},advance(ms){time+=ms;for(const t of [...this.map.values()])if(t.end<=time){this.map.delete(t);t.fn();}}};
+const engine=createBinaryTransfers({tempParent:()=>stage,maxChunkBytes:4,maxBytes:1000,maxAggregateBytes:2000,smallPacketBytes:6,idleTimeoutMs:30,timers});
+const g={},events=[],endpoint={generation:g,v2:true,binarySupported:true,active:()=>true,emit(name,body){events.push({name,body});return true;}};
+const buf=Buffer.from([0,255,128,1,2,3,4,5,6,7]),upload=(id,over={})=>({
+ transferId:"t-"+id,requestId:"q-"+id,routeId:"r-"+id,replyId:"web",operation:"file.export",taskId:id,fileName:id+".pdf",mode:"binary",totalBytes:buf.length,chunkBytes:4,chunkCount:3,sha256:digest(buf),...over
+});
+const stamp=d=>({transferId:d.transferId,requestId:d.requestId,routeId:d.routeId,replyId:d.replyId});
+let commits=0;
+const validate=t=>validateBinaryExportRequest(t,config);
+function commit(task,source,ep){
+ commits++;
+ return handleFileExportTask({emit(){}},task,config,{v2:true,negotiated:true,transit:true,connection:ep.generation,binarySource:source});
+}
+const start=d=>engine.startUpload(endpoint,d,validate,commit);
+const chunk=(d,index,data=buf.subarray(index*4,Math.min(buf.length,(index+1)*4)))=>engine.chunkUpload(endpoint,{...stamp(d),index,data});
+const end=d=>engine.endUpload(endpoint,stamp(d));
+const event=(name,status)=>events.filter(e=>e.name===name&&(status===undefined||e.body.status===status));
+function clean(){assert.deepEqual(fs.readdirSync(stage),[]);assert.deepEqual(engine.stats(),{active:0,reserved:0});}
+(async()=>{
+ const a=upload("good");start(a);assert.deepEqual(event("transfer.ack","STARTED").at(-1).body.index,-1);assert.equal(fs.readdirSync(stage).length,1);
+ chunk(a,0);chunk(a,1);chunk(a,1);assert.equal(event("transfer.ack","CHUNK").length,3);chunk(a,2);end(a);
+ assert.equal(commits,1);assert.deepEqual(fs.readFileSync(path.join(out,"good.pdf")),buf);assert.equal(event("transfer.ack","VERIFIED").at(-1).body.index,3);
+ const success=event("file.export.success").at(-1).body;assert.equal(success.sha256,digest(buf));assert.equal(success.bytes,buf.length);assert.equal(success.transferId,a.transferId);
+ clean();start(a);assert.equal(commits,1);assert.equal(event("transfer.abort").at(-1).body.code,"BUSY");mark("actual chunked raw binary persisted via same authorized file path; independent final bytes/SHA; duplicate ACK/no duplicate commit");
+ for(const [id,over,code] of [["invalid-shape",{chunkCount:2},"INVALID_PAYLOAD"],["no-sha",{sha256:"x"},"INVALID_PAYLOAD"],["double-body",{payload:"AA=="},"INVALID_PAYLOAD"],["oversize",{totalBytes:1001,chunkCount:251},"INVALID_PAYLOAD"],["path",{fileName:"../outside.pdf"},"FILE_NAME_INVALID"],["overwrite",{conflictPolicy:"overwrite"},"FORBIDDEN"]]){
+  start(upload(id,over));assert.equal(event("transfer.abort").at(-1).body.code,code);clean();
+ }mark("strict source metadata, shape and actual authorized file policy preflight before temp or final write");
+ const bad=upload("wrong-digest",{sha256:"0".repeat(64)});start(bad);[0,1,2].forEach(i=>chunk(bad,i));end(bad);assert.equal(event("transfer.abort").at(-1).body.code,"CHECKSUM_MISMATCH");assert.ok(!fs.existsSync(path.join(out,"wrong-digest.pdf")));clean();
+ const short=upload("short");start(short);chunk(short,0);end(short);assert.equal(event("transfer.abort").at(-1).body.code,"SIZE_MISMATCH");clean();
+ const order=upload("out-of-order");start(order);chunk(order,1);assert.equal(event("transfer.abort").at(-1).body.code,"INVALID_PAYLOAD");clean();
+ const diff=upload("changed");start(diff);chunk(diff,0);chunk(diff,0,Buffer.from([9,9,9,9]));assert.equal(event("transfer.abort").at(-1).body.code,"REQUEST_CONFLICT");clean();
+ mark("missing/incorrect SHA, index, chunk or duplicate content aborts and cleans actual temp without publishing");
+ const foreign=upload("foreign");start(foreign);engine.chunkUpload(endpoint,{...stamp(foreign),replyId:"other-web",index:0,data:buf.subarray(0,4)});assert.equal(engine.stats().active,1);chunk(foreign,0);engine.peerAbort(endpoint,stamp(foreign));clean();mark("wrong caller cannot supply bytes/abort another actual transfer; matching abort cleans");
+ const timeout=upload("idle");start(timeout);timers.advance(30);assert.equal(event("transfer.abort").at(-1).body.code,"TIMEOUT");clean();
+ const disconnected=upload("disconnected");start(disconnected);chunk(disconnected,0);engine.disconnect(g);clean();assert.equal(commits,1);mark("idle expiration and generation disconnect remove real staged bytes, no automatic commit");
+ let close;const lease={isAlive:()=>true,onClose:fn=>{close=fn}};
+ const task={requestId:"render-q",routeId:"render-r",replyId:"web",binaryChunks:true};
+ events.length=0;
+ const rendered=engine.sendRender(endpoint,task,"render-pdf",{templateId:"tpl",buffer:buf},lease);
+ const startEvent=event("transfer.start")[0].body;assert.ok(startEvent);assert.equal(event("transfer.chunk").length,0);assert.equal(startEvent.chunkBytes,4);assert.equal(startEvent.chunkCount,3);
+ const rt={transferId:startEvent.transferId,requestId:task.requestId,routeId:task.routeId,replyId:task.replyId};
+ const ack=(index,status)=>engine.ackDownload(endpoint,{...rt,index,status});
+ ack(-1,"STARTED");assert.deepEqual(event("transfer.chunk").map(x=>x.body.index),[0,1]);
+ ack(0,"CHUNK");assert.deepEqual(event("transfer.chunk").map(x=>x.body.index),[0,1,2]);assert.equal(event("transfer.end").length,0);
+ ack(1,"CHUNK");assert.equal(event("transfer.end").length,0);ack(2,"CHUNK");assert.equal(event("transfer.end").length,1);
+ assert.deepEqual(Buffer.concat(event("transfer.chunk").map(x=>x.body.data)),buf);
+ let resolved=false;rendered.then(()=>resolved=true);await Promise.resolve();assert.equal(resolved,false);ack(3,"VERIFIED");const meta=await rendered;assert.equal(meta.transferId,rt.transferId);assert.equal(meta.sha256,digest(buf));assert.equal(meta.bytes,buf.length);assert.ok(!Object.hasOwn(meta,"buffer"));close();clean();mark("real Buffer download waits STARTED, max window2, ordered CHUNK ACKs and genuine final VERIFIED before success metadata (no large buffer)");
+ events.length=0;const constrained={...task,requestId:"cap",routeId:"cap-r",binaryChunkBytes:3,binaryMaxBytes:10};
+ const transferred=engine.sendRender(endpoint,constrained,"render-jpeg",{buffer:buf},lease),header=event("transfer.start")[0].body;
+ assert.equal(header.chunkBytes,3);assert.equal(header.chunkCount,4);
+ const cAck=(index,status)=>engine.ackDownload(endpoint,{...stamp({...constrained,transferId:header.transferId}),index,status});
+ cAck(-1,"STARTED");assert.deepEqual(event("transfer.chunk").map(x=>x.body.index),[0,1]);
+ cAck(1,"CHUNK");assert.deepEqual(event("transfer.chunk").map(x=>x.body.index),[0,1,2]);
+ cAck(0,"CHUNK");assert.deepEqual(event("transfer.chunk").map(x=>x.body.index),[0,1,2,3]);
+ cAck(3,"CHUNK");assert.equal(event("transfer.end").length,0);cAck(2,"CHUNK");assert.equal(event("transfer.end").length,1);cAck(4,"VERIFIED");await transferred;clean();
+ await assert.rejects(engine.sendRender(endpoint,{...constrained,requestId:"too-small-max",binaryMaxBytes:9},"render-jpeg",{buffer:buf},lease),e=>e.code==="TOO_LARGE");
+ mark("trust relay-negotiated common limits and count valid out-of-order ACKs within two-sent window");
+ events.length=0;const wrongTask={...task,requestId:"wrong",routeId:"wrong-route"};const wrong=engine.sendRender(endpoint,wrongTask,"render-jpeg",{buffer:buf},lease);const ws=event("transfer.start")[0].body;engine.ackDownload(endpoint,{...stamp({...wrongTask,transferId:ws.transferId}),index:3,status:"VERIFIED"});await assert.rejects(wrong,e=>e.code==="INVALID_PAYLOAD");clean();mark("early fake VERIFIED cannot produce business success");
+ events.length=0;const idleTask={...task,requestId:"idle-r",routeId:"idle-route"};const pending=engine.sendRender(endpoint,idleTask,"render-jpeg",{buffer:buf},lease);timers.advance(30);await assert.rejects(pending,e=>e.code==="TIMEOUT");clean();mark("missing genuine receiver ACK expires; no auto retry");
+ const legacy=await engine.sendRender({...endpoint,binarySupported:false},task,"render-pdf",{buffer:buf},lease);assert.deepEqual(legacy.buffer,buf);
+ const small=await engine.sendRender(endpoint,{...task,requestId:"small"},"render-pdf",{buffer:Buffer.from([1,2,3])},lease);assert.equal(small.buffer.length,3);
+ await assert.rejects(engine.sendRender({...endpoint,binarySupported:false},task,"render-pdf",{buffer:Buffer.alloc(950000)},lease),e=>e.code==="TOO_LARGE");mark("legacy and negotiated small packet remain actual Buffer; oversized legacy result explicit error");
+ const capEngine=createBinaryTransfers({maxBytes:5000,maxChunkBytes:1024,smallPacketBytes:4096,timers,tempParent:()=>stage});
+ const limited={...task,requestId:"limit-small",binaryMaxBytes:1024};
+ const atLimit=await capEngine.sendRender(endpoint,limited,"render-pdf",{buffer:Buffer.alloc(1024)},lease);assert.equal(atLimit.buffer.length,1024);
+ await assert.rejects(capEngine.sendRender(endpoint,limited,"render-pdf",{buffer:Buffer.alloc(1025)},lease),e=>e.code==="TOO_LARGE");
+ await assert.rejects(capEngine.sendRender(endpoint,limited,"render-pdf",{buffer:Buffer.alloc(4096)},lease),e=>e.code==="TOO_LARGE");
+ const notNegotiated=await capEngine.sendRender({...endpoint,binarySupported:false},limited,"render-pdf",{buffer:Buffer.alloc(4096)},lease);assert.equal(notNegotiated.buffer.length,4096);
+ mark("negotiated common 1024-byte limit applies even below small-packet threshold; legal 1024, illegal 1025/4096, legacy small packet unchanged");
+ const off=upload("off");engine.startUpload({...endpoint,binarySupported:false},off,validate,commit);assert.equal(commits,1);clean();mark("no real transfer possible without declared full binary capability");
+ engine.disconnect(g);assert.equal(timers.map.size,0);
+ console.log(JSON.stringify({verdict:"PASS",count:passed.length,checks:passed},null,2));
+})().catch(e=>{console.error(e);process.exitCode=1;}).finally(()=>{assert.equal(path.dirname(fs.realpathSync.native(root)),rootParent);fs.rmSync(root,{recursive:true,force:false});});

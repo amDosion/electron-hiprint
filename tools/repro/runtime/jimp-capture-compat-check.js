@@ -16,7 +16,7 @@ async function main(){
   const lease={window:w,payload:{taskId:"fixture-jpeg"},isAlive:()=>leaseAlive,complete(){assert.ok(leaseAlive);leaseAlive=false;finished.push("finish");}};
   const electron={app:{isPackaged:true},BrowserWindow:null,ipcMain:{},screen:{}};
   const fakeSocket={id:"fixture-only",emit(event,payload){assert.ok(leaseAlive);emissions.push([event,payload]);}};
-  const map={fs:{writeFile(){throw Error("real file write blocked")}},electron,path,jimp,dayjs:()=>({}),"./asset-url":{},"../tools/utils":{},"./printer-status":{},"./print-log-writer":{},"./print-submit":{},"./printer-readiness-resolver":{},"./print-page-size":{},"./print-task-lease":{claimTask:()=>lease,socketFor:()=>fakeSocket}};
+  const map={fs:{writeFile(){throw Error("real file write blocked")}},electron,path,jimp,dayjs:()=>({}),"./binary-transfer":require(path.join(root,"src/binary-transfer.js")),"./asset-url":{},"../tools/utils":{},"./printer-status":{},"./print-log-writer":{},"./print-submit":{},"./printer-readiness-resolver":{},"./print-page-size":{},"./print-task-lease":{claimTask:()=>lease,socketFor:()=>fakeSocket}};
   const mod={exports:{}};
   vm.runInNewContext(fs.readFileSync(file,"utf8")+"\nmodule.exports.captureFixture=capturePage;",{module:mod,exports:mod.exports,require:k=>{if(!Object.hasOwn(map,k))throw Error("blocked dependency "+k);return map[k]},global:{RENDER_RUNNER_DONE:{}},console:{log(){}},setTimeout,Buffer},{filename:file});
   await mod.exports.captureFixture({}, {width,height:20,templateId:"synthetic",replyId:"local-only",taskId:"fixture-jpeg"});

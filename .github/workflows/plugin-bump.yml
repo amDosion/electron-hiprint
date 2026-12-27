@@ -38,7 +38,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  protocol-contract:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/protocol-contract.yml
+
   bump-and-tag:
+    needs: protocol-contract
     name: Prepare client version and push tag
     if: >-
       github.event_name != 'push' ||

@@ -8,6 +8,7 @@ const { printPdf, printPdfBlob } = require("./pdf-print");
 const { getFileAssetUrl } = require("./asset-url");
 const { store, getCurrentPrintStatusByName } = require("../tools/utils");
 const { writePrintLog } = require("./print-log-writer");
+const { emitTaskResult } = require("./relay-session");
 const { claimTask, socketFor } = require("./print-task-lease");
 const { printOptions, pdfOptions, submitNative } = require("./print-submit");
 const { resolvePrinterReadiness } = require("./printer-readiness-resolver");
@@ -72,7 +73,7 @@ async function doPrint(event, reply) {
   // Trusted host options/content come from the queue; the renderer only reports actual measured pages.
   lease.setMeasuredPages(reply.pageNum);
   const data = { ...lease.payload };
-  const socket = socketFor(data);
+  const socket = socketFor(lease.payload);
   const type = String(data.type || "html").toLowerCase();
   let deviceName = data.printer,
     status = "success",
@@ -151,11 +152,11 @@ async function doPrint(event, reply) {
           errorMessage: message,
           omitPdfBlob: true,
         });
-        socket?.emit(status === "success" ? "success" : "error", {
+        emitTaskResult(socket, status === "success" ? "success" : "error", {
           msg: message || "打印成功",
           templateId: data.templateId,
           replyId: data.replyId,
-        });
+        }, status);
         console.log(status === "success" ? "打印任务完成" : "打印任务失败");
       } finally {
         lease.complete();

@@ -14,6 +14,11 @@ permissions:
   contents: read
 
 jobs:
+  protocol-contract:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/protocol-contract.yml
+
   syntax:
     name: Syntax checks
     runs-on: ubuntu-latest

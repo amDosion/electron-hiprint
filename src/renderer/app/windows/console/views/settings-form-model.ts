@@ -30,6 +30,7 @@ export interface SetFormData {
   closeType: string
   pdfPath: string
   defaultPrinter: string
+  allowRemotePrintStatus: boolean
   exportDirectoryEnabled: boolean
   exportDirectoryPath: string
   exportDirectoryDisplayName: string
@@ -57,6 +58,7 @@ export const DEFAULTS: SetFormData = {
   closeType: 'tray',
   pdfPath: '',
   defaultPrinter: '',
+  allowRemotePrintStatus: false,
   exportDirectoryEnabled: false,
   exportDirectoryPath: '',
   exportDirectoryDisplayName: '',

@@ -67,14 +67,20 @@ async function main(){
  const stale=fail(await call("clear",scope));assert.equal(control.prepare("SELECT count(*) n FROM print_logs").get().n,100);
  const utilFile=fs.readFileSync(path.join(root,"tools/utils.js"),"utf8");
  const func=utilFile.slice(utilFile.indexOf("const SQLITE_MAX_VARIABLE_NUMBER"),utilFile.indexOf("function withReplyId"));
- const so={exports:{}};vm.runInNewContext(func+"\nmodule.exports=queryPrintStatus",{module:so,db,require:k=>{assert.equal(k,"../src/reprint-capability");return require(path.join(root,"src/reprint-capability"))}});
+ const so={exports:{}};vm.runInNewContext(func+"\nmodule.exports=queryPrintStatus",{module:so,db,Buffer,require:k=>{assert.equal(k,"../src/reprint-capability");return require(path.join(root,"src/reprint-capability"))}});
  const socket=ids=>new Promise((yes,no)=>so.exports(ids,yes,no));
- const sr=await socket(["TEST"]);assert.equal(sr.length,100);assert(!sr.some(r=>"data" in r));assert.equal(sr.find(r=>r.id===2).rePrintAble,0);assert.equal(sr.find(r=>r.id===1).rePrintAble,1);assert.equal(sr.find(r=>r.id===1).timestamp,"2026-07-21 02:25:59");assert.equal((await socket([])).length,20);assert.equal((await socket(["unknown"])).length,0);await assert.rejects(()=>socket(Array(1000).fill("TEST")));
- rep.checks.socket="actual queryPrintStatus; UTC + shape retained, by-template & latest20 & 999 limit; row eligibility agrees with console";
+ const sr=await socket(["TEST"]);assert.equal(sr.length,100);assert(!sr.some(r=>"data" in r));assert.equal(sr.find(r=>r.id===2).rePrintAble,0);assert.equal(sr.find(r=>r.id===1).rePrintAble,1);assert.equal(sr.find(r=>r.id===1).timestamp,"2026-07-21 02:25:59");assert.equal((await socket([])).length,20);assert.equal((await socket(["unknown"])).length,0);await assert.rejects(()=>socket(Array(1000).fill("TEST")));await assert.rejects(()=>socket("TEST"));await assert.rejects(()=>socket([null]));
+ control.exec("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<201) INSERT INTO print_logs(templateId,status,data,errorMessage) SELECT 'LIMIT-TEST','failed','{}','' FROM n");
+ await assert.rejects(()=>socket(["LIMIT-TEST"]),/超过安全上限/);
+ control.exec("DELETE FROM print_logs WHERE templateId='LIMIT-TEST'");
+ control.exec("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50) INSERT INTO print_logs(templateId,status,data,errorMessage) SELECT 'BYTE-TEST','failed','{}',hex(zeroblob(4096)) FROM n");
+ await assert.rejects(()=>socket(["BYTE-TEST"]),/超过安全上限/);
+ control.exec("DELETE FROM print_logs WHERE templateId='BYTE-TEST'");
+ rep.checks.socket="actual queryPrintStatus; UTC, legacy latest20 and shape; bound 999 request IDs, filtered SQL limit+1 and 256KiB fail closed; malformed rejects; replay eligibility agrees with console";
  const readonly=makeRuntime(ro);const rScope=assertOK(await readonly.call("count"));
  const roMessage=fail(await readonly.call("clear",rScope));assert.match(roMessage,/readonly/i);
- scope=assertOK(await call("count"));control.exec("BEGIN IMMEDIATE");
- let lockMessage;try{lockMessage=fail(await call("clear",scope));assert.match(lockMessage,/locked|busy/i)}finally{control.exec("ROLLBACK")}
+ scope=assertOK(await call("count"));
+ let lockMessage;await withExternalWriterLock(filename,async()=>{lockMessage=fail(await call("clear",scope));assert.match(lockMessage,/locked|busy/i)});
  assert.equal(control.prepare("SELECT count(*) n FROM print_logs").get().n,100);
  assertOK(await call("reprint",1));assert.equal(queued,1);fail(await call("reprint",2));fail(await call("reprint",3));fail(await call("reprint",999));runtime.setReprint(false);fail(await call("reprint",1));assert.equal(queued,1);
  scope=assertOK(await call("count"));let [first,repeated]=await Promise.all([call("clear",scope),call("clear",scope)]);assert.equal(assertOK(first).affected,100);fail(repeated);assert.equal((await query({})).total,0);
@@ -83,6 +89,22 @@ async function main(){
  rep.checks.replay="row status, absent id, disabled setting, printer preserved; only injected test queue called (once)";
  rep.checks.vueLifecycle=await require("./print-log-view-race-fixture")(root,model,call,seed,control);
  await perf(call);
+}
+// A lock owned by a distinct process works on POSIX as well as Windows; two SQLite
+// implementations loaded into the same process are not independent OS lock owners.
+async function withExternalWriterLock(file,action){
+ const {spawn}=require("node:child_process");
+ const childCode="const {DatabaseSync}=require('node:sqlite');const d=new DatabaseSync(process.argv[1]);d.exec('BEGIN IMMEDIATE');let done=false;function stop(){if(done)return;done=true;d.exec('ROLLBACK');d.close();if(process.connected)process.disconnect();}process.once('message',stop);process.once('disconnect',stop);process.send('locked');";
+ const p=spawn(process.execPath,["-e",childCode,file],{windowsHide:true,stdio:["ignore","ignore","ignore","ipc"]});
+ const ended=new Promise(resolve=>p.once("exit",(code,signal)=>resolve({code,signal})));
+ let timer;try{
+   await Promise.race([new Promise((yes,no)=>{p.once("error",no);p.once("message",v=>v==="locked"?yes():no(Error("unexpected lock message")));}),ended.then(()=>{throw Error("lock helper exited before holding lock")}),new Promise((_,no)=>{timer=setTimeout(()=>no(Error("synthetic lock helper timeout")),5000);})]);
+   return await action();
+ }finally{
+   clearTimeout(timer);if(p.connected)p.send("release",()=>{});
+   const stopTimer=setTimeout(()=>{if(p.exitCode===null)p.kill();},2500);
+   try{await ended;}finally{clearTimeout(stopTimer);}
+ }
 }
 async function perf(call){
  control.exec("BEGIN");for(let i=0;i<100000;i++)seed("2026-07-"+String(1+(i%28)).padStart(2,"0")+" "+String(i%24).padStart(2,"0")+":30:00",i%7===0,i%1000===0?JSON.stringify({html:"synthetic："+("示例".repeat(1024))}):common);control.exec("COMMIT");

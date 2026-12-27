@@ -21,8 +21,13 @@ const {
   normalizeExportDirectoryConfig,
   getExportCapability: getFileExportCapability,
   handleFileExportTask: handleConfiguredFileExportTask,
+  validateBinaryExportRequest,
 } = require("./file-export");
 const clientStatus = require("./client-status");
+const { bindRelaySession, relayEndpoint, captureQueuedEndpoint, emitTaskResult } = require("../src/relay-session");
+const { createFragmentAssembler } = require("../src/fragment-assembler");
+const { protectRequest, ownStatuses } = require("../src/request-receipts");
+const { binaryTransfers } = require("../src/binary-transfer");
 
 /**
  * win32-pdf-printer 的 paper-size-info.exe 会被 electron-builder 解压到 app.asar.unpacked。
@@ -155,6 +160,7 @@ const schema = {
       type: "string",
     },
   },
+  allowRemotePrintStatus: { type: "boolean", default: false },
   allowedIppHosts: {
     type: "array",
     default: [],
@@ -298,13 +304,6 @@ const _address = {
 };
 
 /**
- * @description: 检查分片任务实例，用于自动删除超时分片信息
- */
-const watchTaskInstance = generateWatchTask(
-  () => global.PRINT_FRAGMENTS_MAPPING,
-)();
-
-/**
  * @description: 尝试获取客户端唯一id，依赖管理员权限与注册表读取
  * @return {string}
  */
@@ -338,8 +337,8 @@ function getIppTargetError(rawUrl) {
   return getNetworkIppTargetError(rawUrl, getAllowedIppHosts());
 }
 
-function handleFileExportTask(client, task) {
-  handleConfiguredFileExportTask(client, task, getExportDirectoryConfig());
+function handleFileExportTask(client, task, context) {
+  handleConfiguredFileExportTask(client, task, getExportDirectoryConfig(), context);
 }
 
 /**
@@ -357,11 +356,18 @@ function emitClientInfo(socket) {
   });
 }
 
-async function getConfiguredPrinterList() {
+async function getConfiguredPrinterList({strict = false} = {}) {
   const defaultPrinter = store.get("defaultPrinter", "");
   const win = getAppWindow();
-  if (!win || win.isDestroyed()) return [];
+  if (!win || win.isDestroyed() || win.webContents.isDestroyed?.()) {
+    if (strict) throw Error("打印机列表暂未就绪");
+    return [];
+  }
   const printers = await win.webContents.getPrintersAsync();
+  if (!Array.isArray(printers) || (strict && (win.isDestroyed() ||
+      win.webContents.isDestroyed?.() || getAppWindow() !== win ||
+      printers.some(p=>!p || typeof p.name !== "string" || !p.name))))
+    throw Error("打印机列表无法验证");
   return printers.map((printer) => ({
     ...printer,
     defaultPrinter,
@@ -370,67 +376,11 @@ async function getConfiguredPrinterList() {
 }
 
 /**
- * 生成检查分片任务的闭包函数
- * @param {Object} getCheckTarget 获取校验对象，最后会得到global.PRINT_FRAGMENTS_MAPPING
- * @returns {Function}
- */
-function generateWatchTask(getCheckTarget) {
-  // 记录当前检查任务是否开启，避免重复开启任务
-  let isWatching = false;
-  /**
-   * @description: 检查分片任务实例创建函数
-   * @param {Object} config 检查参数，根据实际情况调整
-   * @param {number} [config.checkInterval=5] 执行内存检查的时间间隔，单位分钟
-   * @param {number} [config.expire=10] 分片信息过期时间，单位分钟，不应过小
-   */
-  return function generateWatchTaskInstance(config = {}) {
-    // 合并用户和默认配置
-    const realConfig = Object.assign(
-      {
-        checkInterval: 5, // 默认检查间隔
-        expire: 10, // 默认过期时间
-      },
-      config,
-    );
-    return {
-      startWatch() {
-        if (isWatching) return;
-        this.createWatchTimeout();
-      },
-      createWatchTimeout() {
-        // 更新开关状态
-        isWatching = true;
-        return setTimeout(
-          this.clearFragmentsWhichIsExpired.bind(this),
-          realConfig.checkInterval * 60 * 1000,
-        );
-      },
-      clearFragmentsWhichIsExpired() {
-        const checkTarget = getCheckTarget();
-        const currentTimeStamp = Date.now();
-        Object.entries(checkTarget).map(([id, fragmentInfo]) => {
-          // 获取任务最后更新时间
-          const { updateTime } = fragmentInfo;
-          // 任务过期时，清除任务信息释放内存
-          if (currentTimeStamp - updateTime > realConfig.expire * 60 * 1000) {
-            delete checkTarget[id];
-          }
-        });
-        // 获取剩余任务数量
-        const printTaskCount = Object.keys(checkTarget).length;
-        // 还有打印任务，继续创建检查任务
-        if (printTaskCount) this.createWatchTimeout();
-        // 更新开关状态
-        else isWatching = false;
-      },
-    };
-  };
-}
-
-/**
  * SQLite bound-parameter limit
  */
 const SQLITE_MAX_VARIABLE_NUMBER = 999;
+const STATUS_MAX_ROWS = 200;
+const STATUS_MAX_BYTES = 256 * 1024;
 
 /**
  * @description: 查询打印状态，按 templateIds 过滤打印记录并通过回调返回结果；
@@ -443,6 +393,11 @@ const SQLITE_MAX_VARIABLE_NUMBER = 999;
 function queryPrintStatus(templateIds, onSuccess, onError) {
   // Wait for the independent print schema and startup retention pass.
   // The callback/socket protocol stays unchanged.
+  if (!Array.isArray(templateIds) || templateIds.length > SQLITE_MAX_VARIABLE_NUMBER ||
+      templateIds.some(id => typeof id !== "string" || !id.trim() || id.length > 512)) {
+    onError(new Error("打印状态查询参数无效"));
+    return;
+  }
   db.whenPrintReady().then(()=>readPrintStatus(templateIds,onSuccess,onError),onError);
 }
 function readPrintStatus(templateIds, onSuccess, onError) {
@@ -453,12 +408,20 @@ function readPrintStatus(templateIds, onSuccess, onError) {
     "CASE WHEN (" + replayCodeSql + ")='READY' THEN 1 ELSE 0 END AS rePrintAble, errorMessage FROM print_logs";
   const orderBy = " ORDER BY timestamp DESC, id DESC";
 
-  // Empty templateIds → return latest 20 records
-  if (!Array.isArray(templateIds) || templateIds.length === 0) {
-    db.all(`${baseSelect}${orderBy} LIMIT 20`, [], (err, rows) => {
-      if (err) onError(err);
-      else onSuccess(rows);
-    });
+  function deliver(err, rows) {
+    if (err || !Array.isArray(rows)) { onError(new Error("打印状态查询失败")); return; }
+    let bytes;
+    try { bytes = Buffer.byteLength(JSON.stringify(rows), "utf8"); }
+    catch { onError(new Error("打印状态查询失败")); return; }
+    if (rows.length > STATUS_MAX_ROWS || bytes > STATUS_MAX_BYTES) {
+      onError(new Error("打印状态查询结果超过安全上限，请缩小查询范围"));
+      return;
+    }
+    onSuccess(rows);
+  }
+  // An explicit latest-20 query is bounded by definition, not silent truncation.
+  if (templateIds.length === 0) {
+    db.all(`${baseSelect}${orderBy} LIMIT 20`, [], deliver);
     return;
   }
 
@@ -474,12 +437,9 @@ function readPrintStatus(templateIds, onSuccess, onError) {
 
   const placeholders = templateIds.map(() => "?").join(",");
   db.all(
-    `${baseSelect} WHERE templateId IN (${placeholders})${orderBy}`,
+    `${baseSelect} WHERE templateId IN (${placeholders})${orderBy} LIMIT ${STATUS_MAX_ROWS + 1}`,
     templateIds,
-    (err, rows) => {
-      if (err) onError(err);
-      else onSuccess(rows);
-    },
+    deliver,
   );
 }
 
@@ -510,12 +470,14 @@ function normalizeIppMessage(message) {
 function bindIppHandlers(socket, { label, includeReplyId }) {
   socket.on("ippPrint", (options) => {
     console.log(`${label} ${socket.id}: ippPrint`);
+    const replies = includeReplyId ? protectRequest(relayEndpoint(socket, options, "ippPrint"), options, "ippPrint") : socket;
+    if (!replies) return;
     const replyId = options && options.replyId;
     try {
       const { url, opt, action, message } = options;
       const targetError = getIppTargetError(url);
       if (targetError) {
-        socket.emit(
+        replies.emit(
           "ippPrinterCallback",
           withReplyId(
             { type: targetError.name, msg: targetError.message },
@@ -526,9 +488,9 @@ function bindIppHandlers(socket, { label, includeReplyId }) {
         return;
       }
       let printer = ipp.Printer(url, opt);
-      socket.emit(
+      replies.emit(
         "ippPrinterConnected",
-        includeReplyId ? { printer, replyId } : printer,
+        includeReplyId ? { printer, replyId, ...(replies.v2 && { stage: "IPP_CLIENT_CREATED", verified: false }) } : printer,
       );
       let msg = normalizeIppMessage(message);
       /**
@@ -537,7 +499,7 @@ function bindIppHandlers(socket, { label, includeReplyId }) {
        * action: Cancel-Job 取消打印任务
        */
       printer.execute(action, msg, (err, res) => {
-        socket.emit(
+        replies.emit(
           "ippPrinterCallback",
           err
             ? withReplyId(
@@ -553,7 +515,7 @@ function bindIppHandlers(socket, { label, includeReplyId }) {
       });
     } catch (error) {
       console.log(`${label} ${socket.id}: ippPrint error: ${error.message}`);
-      socket.emit(
+      replies.emit(
         "ippPrinterCallback",
         withReplyId(
           { type: error.name, msg: error.message },
@@ -566,12 +528,14 @@ function bindIppHandlers(socket, { label, includeReplyId }) {
 
   socket.on("ippRequest", (options) => {
     console.log(`${label} ${socket.id}: ippRequest`);
+    const replies = includeReplyId ? protectRequest(relayEndpoint(socket, options, "ippRequest"), options, "ippRequest") : socket;
+    if (!replies) return;
     const replyId = options && options.replyId;
     try {
       const { url, data } = options;
       const targetError = getIppTargetError(url);
       if (targetError) {
-        socket.emit(
+        replies.emit(
           "ippRequestCallback",
           withReplyId(
             { type: targetError.name, msg: targetError.message },
@@ -583,7 +547,7 @@ function bindIppHandlers(socket, { label, includeReplyId }) {
       }
       let _data = ipp.serialize(data);
       ipp.request(url, _data, (err, res) => {
-        socket.emit(
+        replies.emit(
           "ippRequestCallback",
           err
             ? withReplyId(
@@ -599,7 +563,7 @@ function bindIppHandlers(socket, { label, includeReplyId }) {
       });
     } catch (error) {
       console.log(`${label} ${socket.id}: ippRequest error: ${error.message}`);
-      socket.emit(
+      replies.emit(
         "ippRequestCallback",
         withReplyId(
           { type: error.name, msg: error.message },
@@ -611,16 +575,23 @@ function bindIppHandlers(socket, { label, includeReplyId }) {
   });
 }
 
-function queueWindowTask(data, socketId, clientType, channel, isRender) {
+function queueWindowTask(data, socketId, clientType, channel, isRender, origin, pinnedEndpoint) {
   const { dispatchQueued, socketFor } = require("../src/print-task-lease");
+  const operation = pinnedEndpoint ? "printByFragments" : isRender ? ({ print: "render-print", pdf: "render-pdf", png: "render-jpeg" })[channel] : "news";
+  const relay = clientType === "transit" || clientType === "client";
+  const rawEndpoint = pinnedEndpoint || (relay && origin ? relayEndpoint(origin, data, operation) : null);
+  const endpoint = rawEndpoint ? protectRequest(rawEndpoint, data, operation) : null;
+  if (rawEndpoint && !endpoint) return;
   const payload = { ...data, socketId, clientType, taskId: uuidv7(), pageNum: undefined };
+  if (origin) captureQueuedEndpoint(payload, origin, operation, endpoint);
   return dispatchQueued({
     runner: isRender ? RENDER_RUNNER : PRINT_RUNNER,
     doneMap: isRender ? RENDER_RUNNER_DONE : PRINT_RUNNER_DONE,
     channel, payload,
     open: () => isRender ? require("../src/render").openWindow() : require("../src/print").openWindow(),
     onBusy: busy => { if (!isRender) getAppWindow()?.webContents.send("printTask", busy); },
-    onFailure: (d, message, status) => {
+    onState: status => endpoint?.state?.(status),
+    onFailure: (d, message, status, code) => {
       const socket = socketFor(d);
       const event = isRender ? ({ print:"render-print-error", pdf:"render-pdf-error", png:"render-jpeg-error" })[channel] : "error";
       try {
@@ -629,56 +600,141 @@ function queueWindowTask(data, socketId, clientType, channel, isRender) {
           data:d,pageNum:d.pageNum,status,rePrintAble:d.rePrintAble,errorMessage:message,omitPdfBlob:true,
         });
       } finally {
-        socket?.emit(event, {msg:message,templateId:d.templateId,replyId:d.replyId});
+        emitTaskResult(socket, event, {msg:message,templateId:d.templateId,replyId:d.replyId}, status, code);
       }
     },
   });
 }
-function enqueuePrintTask(data, socketId, clientType) {
-  return queueWindowTask(data, socketId, clientType, "print-new", false);
+function enqueuePrintTask(data, socketId, clientType, origin, pinnedEndpoint) {
+  return queueWindowTask(data, socketId, clientType, "print-new", false, origin, pinnedEndpoint);
 }
 
 function bindPrintTaskHandler(socket, clientType) {
   socket.on("news", (data) => {
-    if (data) enqueuePrintTask(data, socket.id, clientType);
+    if (data) enqueuePrintTask(data, socket.id, clientType, socket);
   });
 }
 
-function enqueueRenderTask(data, socketId, clientType, channel) {
-  return queueWindowTask(data, socketId, clientType, channel, true);
+function enqueueRenderTask(data, socketId, clientType, channel, origin) {
+  return queueWindowTask(data, socketId, clientType, channel, true, origin);
+}
+
+// One bounded assembler owns both ingress paths. The actual receiving socket,
+// not payload-supplied clientType/socketId, defines the authority and return path.
+const fragmentAssembler = createFragmentAssembler();
+function bindFragmentHandlers(socket, clientType) {
+  const transit = clientType === "transit";
+  let connection;
+  const makeContext = data => {
+    const relay = transit ? relayEndpoint(socket, data, "printByFragments") : null;
+    const generation = transit ? relay.generation : socket;
+    const id = socket.id;
+    if (connection && connection !== generation) fragmentAssembler.disconnect(connection);
+    connection = generation;
+    const active = () => transit ? relay.active() :
+      socket.connected && socket.id === id &&
+      global.SOCKET_SERVER?.sockets?.sockets?.get(id) === socket;
+    const groupId = typeof data?.id === "string" && data.id.length <= 128 ? data.id : undefined;
+    const endpoint = {
+      id, active, v2: !!relay?.v2, generation, queueStatusSupported: !!relay?.queueStatusSupported,
+      emit(event, body) {
+        if (!active()) return false;
+        return transit ? relay.emit(event, { ...body, id: groupId }) : socket.emit(event, body);
+      },
+    };
+    return {
+      connection: generation,
+      transit,
+      strict: !!relay?.explicitlyAdvertised,
+      active,
+      emit: endpoint.emit,
+      enqueue(payload) {
+        return enqueuePrintTask(payload, id, clientType, socket, endpoint);
+      },
+    };
+  };
+  socket.on("printByFragments", data => fragmentAssembler.receive(makeContext(data), data));
+  if (transit) {
+    socket.on("fragmentAbort", data => fragmentAssembler.abort(makeContext(data), data));
+  }
+  socket.on("disconnect", () => {
+    if (connection) fragmentAssembler.disconnect(connection);
+    connection = null;
+  });
 }
 
 function bindRenderTaskHandlers(socket, clientType) {
   socket.on("render-print", (data) => {
-    if (data) enqueueRenderTask(data, socket.id, clientType, "print");
+    if (data) enqueueRenderTask(data, socket.id, clientType, "print", socket);
   });
 
   socket.on("render-jpeg", (data) => {
-    if (data) enqueueRenderTask(data, socket.id, clientType, "png");
+    if (data) enqueueRenderTask(data, socket.id, clientType, "png", socket);
   });
 
   socket.on("render-pdf", (data) => {
-    if (data) enqueueRenderTask(data, socket.id, clientType, "pdf");
+    if (data) enqueueRenderTask(data, socket.id, clientType, "pdf", socket);
   });
 }
 
 function bindFileExportHandler(socket, label) {
-  socket.on("file.export", (data) => {
-    console.log(`${label} ${socket.id}: file.export`);
-    handleFileExportTask(socket, data);
-  });
+  const bind = event => data => {
+    console.log(`${label} ${socket.id}: ${event}`);
+    const transit = socket === global.SOCKET_CLIENT;
+    const endpoint = transit ? relayEndpoint(socket, data, "file.export") : socket;
+    if (transit && !endpoint.active()) return;
+    handleFileExportTask(endpoint, data, {
+      event,
+      transit,
+      v2: transit && endpoint.v2,
+      negotiated: transit && endpoint.negotiated,
+      connection: transit ? endpoint.generation : socket,
+    });
+  };
+  socket.on("file.export", bind("file.export"));
+  socket.on("file.export.v1", bind("file.export.v1"));
 }
 
 function bindPrintStatusHandler(socket, label) {
   socket.on("getPrintStatus", (data) => {
     console.log(`${label} ${socket.id}: getPrintStatus`);
+    if (socket === global.SOCKET_CLIENT) {
+      const endpoint = relayEndpoint(socket, data, "getPrintStatus");
+      const error = (code, msg) => endpoint.emit("printStatusError", {code,msg});
+      if (!endpoint.active()) return;
+      if (store.get("allowRemotePrintStatus") !== true ||
+          !endpoint.explicitlyAdvertised || !endpoint.v2) {
+        error("FORBIDDEN", "远程打印状态查询未授权");
+        return;
+      }
+      const valid = id => typeof id === "string" && id.trim() && id.length <= 128 && !/[\x00-\x1f\x7f]/.test(id);
+      const ids = data?.requestIds;
+      if (!valid(data?.replyId) || !Array.isArray(ids) || ids.length < 1 || ids.length > 20 ||
+          ids.some(id=>!valid(id)) || new Set(ids).size !== ids.length || Object.hasOwn(data,"templateIds")) {
+        error("INVALID_PAYLOAD", "远程只允许查询当前发起连接的任务请求编号");
+        return;
+      }
+      const rows = ownStatuses(endpoint.generation, data.replyId, ids);
+      // Require exactly one proven own record per request. Ambiguous request IDs,
+      // missing IDs, another caller's IDs and pre-session historical rows all fail closed.
+      if (rows.length !== ids.length || new Set(rows.map(r=>r.requestId)).size !== ids.length) {
+        error("FORBIDDEN", "部分请求编号归属无法验证");
+        return;
+      }
+      endpoint.emit("printStatus", { rows: ids.map(id=>rows.find(row=>row.requestId===id)) });
+      return;
+    }
+    const id = socket.id;
+    const active = () => socket.connected && socket.id === id &&
+      global.SOCKET_SERVER?.sockets?.sockets?.get(id) === socket;
+    if (data != null && (typeof data !== "object" || Array.isArray(data))) {
+      if(active())socket.emit("printStatusError",{msg:"打印状态查询参数无效"});
+      return;
+    }
     queryPrintStatus(
-      data && Array.isArray(data.templateIds) ? data.templateIds : [],
-      (rows) => socket.emit("printStatus", rows),
-      (err) => {
-        console.error(`${label} ${socket.id}: getPrintStatus error: ${err.message}`);
-        socket.emit("printStatusError", { msg: err.message });
-      },
+      data?.templateIds === undefined ? [] : data.templateIds,
+      (rows) => { if(active())socket.emit("printStatus", rows); },
+      (err) => { if(active())socket.emit("printStatusError", { msg: err?.message === "打印状态查询结果超过安全上限，请缩小查询范围" ? err.message : "打印状态查询失败或参数无效" }); },
     );
   });
 }
@@ -689,9 +745,26 @@ function bindClientInfoHandlers(socket, label) {
     emitClientInfo(socket);
   });
 
-  socket.on("refreshPrinterList", async () => {
+  socket.on("refreshPrinterList", async (data) => {
     console.log(`${label} ${socket.id}: refreshPrinterList`);
-    socket.emit("printerList", await getConfiguredPrinterList());
+    const transit = socket === global.SOCKET_CLIENT;
+    const relay = transit ? relayEndpoint(socket) : null;
+    const id = socket.id;
+    const active = () => transit ? relay.active() : socket.connected && socket.id === id &&
+      global.SOCKET_SERVER?.sockets?.sockets?.get(id) === socket;
+    const correlated = transit && relay.refreshSupported && data?.refreshId !== undefined;
+    const refreshId = data?.refreshId;
+    if (correlated && (typeof refreshId !== "string" || !refreshId.trim() ||
+        refreshId.length > 128 || /[\x00-\x1f\x7f]/.test(refreshId))) return;
+    try {
+      const printers = await getConfiguredPrinterList({strict: correlated});
+      if (!active()) return;
+      (relay || socket).emit("printerList", correlated ? {refreshId,printers} : printers);
+    } catch {
+      // Do not make an unavailable printer service look like a verified empty list.
+      // A correlated relay refresh expires at T as missing/stale.
+      console.error("Printer list refresh unavailable");
+    }
   });
 }
 
@@ -746,7 +819,8 @@ function initServeEvent(server) {
     }
 
     // 向 client 发送打印机列表
-    socket.emit("printerList", await getConfiguredPrinterList());
+    try { socket.emit("printerList", await getConfiguredPrinterList()); }
+    catch { console.error("Initial printer list unavailable"); }
 
     // 向 client 发送客户端信息
     emitClientInfo(socket);
@@ -811,48 +885,7 @@ function initServeEvent(server) {
      */
     bindPrintTaskHandler(socket, "local");
 
-    /**
-     * @description: client 分批打印任务
-     */
-    socket.on("printByFragments", (data) => {
-      if (data) {
-        const { total, index, htmlFragment, id } = data;
-        const currentInfo =
-          PRINT_FRAGMENTS_MAPPING[id] ||
-          (PRINT_FRAGMENTS_MAPPING[id] = {
-            total,
-            fragments: [],
-            count: 0,
-            updateTime: 0,
-          });
-        // 仅在「合法 index 且该槽位首次填充」时写入并计数，避免重传/重复/越界
-        // 分片把 count 灌大——否则 count 可能在仍有空洞（某 index 未到达）时就达到
-        // total，join("") 会把缺失槽位输出成 "undefined"，造成打印内容空洞。
-        if (
-          Number.isInteger(index) &&
-          index >= 0 &&
-          index < currentInfo.total &&
-          currentInfo.fragments[index] === undefined
-        ) {
-          currentInfo.fragments[index] = htmlFragment;
-          currentInfo.count++;
-        }
-        // 记录更新时间
-        currentInfo.updateTime = Date.now();
-        // 全部片段已传输完毕：因 count 只统计「不同的合法 index 槽位」，
-        // count === total 即等价于 0..total-1 每个槽位都已填充（无空洞校验）。
-        if (currentInfo.total > 0 && currentInfo.count === currentInfo.total) {
-          // 清除全局缓存
-          delete PRINT_FRAGMENTS_MAPPING[id];
-          // 合并全部打印片段信息
-          data.html = currentInfo.fragments.join("");
-          // 添加打印任务
-          enqueuePrintTask(data, socket.id, "local");
-        }
-        // 开始检查任务
-        watchTaskInstance.startWatch();
-      }
-    });
+    bindFragmentHandlers(socket, "local");
 
     bindRenderTaskHandlers(socket, "local");
 
@@ -912,6 +945,7 @@ function emitConnectionStatus(webContents) {
 function initClientEvent() {
   // 作为客户端连接中转服务时只有一个全局 client
   var client = global.SOCKET_CLIENT;
+  bindRelaySession(client);
 
   /**
    * @description: 连接中转服务成功，绑定 socket 事件
@@ -935,7 +969,10 @@ function initClientEvent() {
     }
 
     // 向 中转服务 发送打印机列表
-    client.emit("printerList", await getConfiguredPrinterList());
+    const endpoint = relayEndpoint(client);
+    try { endpoint.emit("printerList", await getConfiguredPrinterList({strict:endpoint.refreshSupported})); }
+    catch { console.error("Initial relay printer list unavailable"); }
+    if (!endpoint.active()) return;
 
     // 向 中转服务 发送客户端信息
     emitClientInfo(client);
@@ -948,8 +985,13 @@ function initClientEvent() {
    * @description: 中转服务 常规打印任务
    */
   bindPrintTaskHandler(client, "transit");
+  bindFragmentHandlers(client, "transit");
   bindRenderTaskHandlers(client, "transit");
   bindFileExportHandler(client, "中转服务");
+  binaryTransfers.bind(client, {
+    validateUpload: task => validateBinaryExportRequest(task, getExportDirectoryConfig()),
+    commitUpload: (task, binarySource, endpoint) => handleConfiguredFileExportTask({emit(){}}, task, getExportDirectoryConfig(), {transit:true,v2:true,negotiated:true,connection:endpoint.generation,binarySource}),
+  });
 
   /**
    * @description: 中转服务 查询打印状态
