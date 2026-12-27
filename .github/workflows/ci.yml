@@ -33,6 +33,9 @@ jobs:
       - name: Check renderer build
         run: |
           npm audit --audit-level=high
+          node tools/repro/runtime/tar8-compat-security-check.js
+          node tools/repro/runtime/electron-restore-security-check.js
+          node tools/repro/runtime/jimp-capture-compat-check.js
           npm run typecheck
           node tools/repro/build/build-pipeline-check.js
           node tools/repro/build/renderer-build-warning-check.js

@@ -10,7 +10,9 @@ const nodeChecks=[
  "runtime/tray-log-window-contract-check","security/print-html-boundary-check","runtime/print-task-ownership-check",
  "runtime/print-log-query-sqlite-check","runtime/software-log-isolated-regression","runtime/software-log-view-races-check",
  "runtime/console-log-lifecycle-check","runtime/confirm-dialog-interaction-check","runtime/log-retention-check",
- "runtime/log-fixture-measure","runtime/log-fixture-startup"
+ "runtime/log-fixture-measure","runtime/log-fixture-startup",
+ "runtime/tar8-compat-security-check","runtime/electron-restore-security-check","runtime/jimp-capture-compat-check",
+ "updater/github-online-upgrade-check"
 ];
 const electronModes=["smoke-print","smoke-software","layout","six","store","legacy-perf","retention","retained-print-layout","status","render","print-sanitize","render-sanitize","ui"];
 const tests=[...nodeChecks.map(n=>[n,["tools/repro/"+n+".js"]]),...electronModes.map(n=>[n,["tools/repro/runtime/log-fixture-launch.js",n]])];

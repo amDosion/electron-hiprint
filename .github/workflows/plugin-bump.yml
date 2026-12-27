@@ -60,6 +60,9 @@ jobs:
         with:
           node-version: "24"
 
+      - name: Audit the release lock before version/tag creation
+        run: npm audit --package-lock-only --audit-level=high
+
       - name: Prepare client version
         id: version
         run: |

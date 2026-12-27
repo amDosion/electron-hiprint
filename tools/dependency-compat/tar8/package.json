@@ -1,0 +1,14 @@
+{
+  "name": "hiprint-tar8-compat",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Narrow legacy extraction adapter using the genuine maintained node-tar 8 API",
+  "main": "index.js",
+  "dependencies": {
+    "tar8": "npm:tar@8.2.2"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

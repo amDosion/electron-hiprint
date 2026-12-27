@@ -130,61 +130,45 @@ function main() {
     "tools/utils.js handles ippPrint/ippRequest at runtime, so ipp must remain a direct packaged dependency and be present in package-lock.json.",
   );
 
+  // Check the real package identity for every physical lock copy, not merely
+  // the hoisted path; official tar8 is an npm alias of the actual tar package.
+  const locked=packageLock.packages || {};
+  const copies=name=>Object.entries(locked).filter(([p,v])=>p && (v.name || p.split("node_modules/").at(-1))===name).map(([,v])=>v);
+  const pinned=(name,versions)=>copies(name).length>0&&copies(name).every(v=>versions.includes(v.version));
   record(
     risks,
     "TAR-OVERRIDE-MISSING",
-    packageJson.overrides &&
-      packageJson.overrides.tar === "7.5.20" &&
-      packageLock.packages &&
-      packageLock.packages["node_modules/tar"] &&
-      packageLock.packages["node_modules/tar"].version === "7.5.20",
-    "tar must be pinned to 7.5.20 at the root override and in package-lock.json so electron-builder, sqlite3, and node-gyp cannot resolve a vulnerable tar 7.5.16 transitive copy.",
+    packageJson.overrides?.tar==="$tar" && packageJson.dependencies?.tar==="file:tools/dependency-compat/tar8" &&
+      locked["node_modules/tar"]?.name==="hiprint-tar8-compat" &&
+      locked["node_modules/tar"]?.resolved==="file:tools/dependency-compat/tar8" &&
+      locked["node_modules/tar8"]?.name==="tar" &&
+      pinned("tar",["8.2.2"]) && /^sha512-/.test(locked["node_modules/tar8"]?.integrity||"") &&
+      /^https:\/\/registry\.npmjs\.org\/tar\//.test(locked["node_modules/tar8"]?.resolved||"") &&
+      read(".npmrc").trim()==="install-links=true",
+    "All real archive readers must use official tar 8.2.2; the distinct local adapter only preserves necessary legacy call shapes.",
   );
 
   record(
     risks,
     "WS-UNDICI-OVERRIDE-MISSING",
-    packageJson.overrides &&
-      packageJson.overrides.ws === "8.21.1" &&
-      packageJson.overrides["node-gyp"] &&
-      packageJson.overrides["node-gyp"].undici === "6.27.0" &&
-      packageLock.packages &&
-      packageLock.packages["node_modules/ws"] &&
-      packageLock.packages["node_modules/ws"].version === "8.21.1" &&
-      packageLock.packages["node_modules/node-gyp/node_modules/undici"] &&
-      packageLock.packages["node_modules/node-gyp/node_modules/undici"].version ===
-        "6.27.0" &&
-      electronGetUndiciVersion?.startsWith("7."),
-    "ws must be pinned to 8.21.1 so engine.io and socket.io-adapter cannot resolve the vulnerable 8.20.1 line; only node-gyp's 6.x undici branch should be pinned to 6.27.0, while @electron/get keeps its compatible 7.x line.",
+    packageJson.overrides?.ws==="8.23.0" && packageJson.overrides?.["node-gyp"]?.undici==="6.29.1" &&
+      pinned("ws",["8.23.0"]) && pinned("undici",["6.29.1","7.30.1"]) &&
+      pinned("engine.io",["6.6.13"]) && pinned("socket.io-parser",["4.2.7"]),
+    "Use the audited WebSocket/HTTP engine versions in every compatible installed copy.",
   );
 
-  const buildDependencyOverrides = {
-    "brace-expansion@1.1.15": "1.1.16",
-    "brace-expansion@2.1.1": "2.1.2",
-    "brace-expansion@5.0.6": "5.0.7",
-    "form-data@4.0.5": "4.0.6",
-    "js-yaml@4.2.0": "4.3.0",
-  };
   record(
     risks,
     "BUILD-DEPENDENCY-OVERRIDES-MISSING",
-    Object.entries(buildDependencyOverrides).every(
-      ([dependency, version]) => packageJson.overrides?.[dependency] === version,
-    ) &&
-      packageLock.packages?.["node_modules/brace-expansion"]?.version ===
-        "1.1.16" &&
-      packageLock.packages?.[
-        "node_modules/@electron/universal/node_modules/brace-expansion"
-      ]?.version === "2.1.2" &&
-      packageLock.packages?.[
-        "node_modules/filelist/node_modules/brace-expansion"
-      ]?.version === "2.1.2" &&
-      packageLock.packages?.[
-        "node_modules/app-builder-lib/node_modules/brace-expansion"
-      ]?.version === "5.0.7" &&
-      packageLock.packages?.["node_modules/form-data"]?.version === "4.0.6" &&
-      packageLock.packages?.["node_modules/js-yaml"]?.version === "4.3.0",
-    "Build-only transitive dependencies must stay on the patched brace-expansion, form-data, and js-yaml releases so the complete audit remains clean.",
+    pinned("brace-expansion",["1.1.21","2.1.7","5.1.6"]) && pinned("form-data",["4.0.6"]) &&
+      pinned("js-yaml",["4.3.3"]) && pinned("cross-spawn",["7.1.2"]) &&
+      pinned("minimatch",["3.1.5","5.1.9","11.0.28"]) && pinned("semver",["5.7.3","6.3.2","7.8.6"]) &&
+      pinned("zod",["4.6.7"]) && pinned("happy-dom",["21.0.4"]) &&
+      pinned("jimp",["1.7.0"]) && pinned("electron-builder",["26.18.1"]) &&
+      pinned("app-builder-lib",["26.18.1"]) && pinned("electron",["43.10.1"]) &&
+      pinned("vite",["8.1.7"]) && pinned("@electron-internal/extract-zip",["1.0.11"]) &&
+      copies("extract-zip").length===0,
+    "Every sensitive package copy uses the audited versions; old extract-zip and Zod 3 must not re-enter the tree.",
   );
 
   record(
@@ -322,10 +306,10 @@ function main() {
       electronScriptRunner.includes("getElectronArch") &&
       electronScriptRunner.includes('fs.writeFileSync(pathFile, platformPath)') &&
       electronScriptRunner.includes('path.join(electronDir, "dist")') &&
-      electronScriptRunner.includes('require("@electron/get")') &&
-      electronScriptRunner.includes('require("extract-zip")') &&
+      electronScriptRunner.includes('import("@electron/get")') &&
+      electronScriptRunner.includes('import("@electron-internal/extract-zip")') &&
       electronScriptRunner.includes("downloadArtifact") &&
-      electronScriptRunner.includes("install.js") &&
+      electronScriptRunner.includes("verifyElectronArchive") && electronScriptRunner.includes("checksums.json") && electronScriptRunner.includes("assertOwnedTarget") &&
       !installersWorkflow.includes("npx electron tools/repro/runtime/packaged-main-startup-log-check.js") &&
       !releaseWorkflow.includes("npx electron tools/repro/runtime/packaged-main-startup-log-check.js"),
     "The packaged startup smoke should not depend on npx electron after electron-builder; its runner must restore Electron path.txt from an existing dist or recreate the Electron runtime directly from the Electron artifact.",
@@ -376,6 +360,17 @@ function main() {
 
   record(
     risks,
+    "RELEASE-BUILD-AUDIT-GATE-MISSING",
+    [installersWorkflow, releaseWorkflow].every(workflow=>{
+      const audit=workflow.indexOf("run: npm audit --audit-level=high");
+      return audit>=0 && audit < workflow.indexOf("npm run ${{ matrix.script }}") &&
+        workflow.includes("tar8-compat-security-check.js") && workflow.includes("packaged-log-policy out/win-unpacked/resources/app.asar") && workflow.includes("github-candidate-release-fixture.js");
+    }) && ciWorkflow.includes("tar8-compat-security-check.js") &&
+    ciWorkflow.includes("electron-restore-security-check.js") && ciWorkflow.includes("jimp-capture-compat-check.js"),
+    "Every release/installer matrix must pass the actual dependency/security gate before building; retain auto-tag and upgrade smoke behavior.",
+  );
+  record(
+    risks,
     "AUTO-TAG-WORKFLOW-MISSING",
     exists(".github/workflows/plugin-bump.yml") &&
       autoTagWorkflow.includes("push:") &&
@@ -385,6 +380,8 @@ function main() {
       autoTagWorkflow.includes(
         "startsWith(github.event.head_commit.message, 'chore(release): client ')",
       ) &&
+      autoTagWorkflow.includes("npm audit --package-lock-only --audit-level=high") &&
+      autoTagWorkflow.indexOf("npm audit --package-lock-only --audit-level=high") < autoTagWorkflow.indexOf("- name: Prepare client version"+String.fromCharCode(10)) &&
       autoTagWorkflow.includes("npm version patch --no-git-tag-version") &&
       autoTagWorkflow.includes("--allow-same-version") &&
       autoTagWorkflow.includes('git push origin "${CLIENT_VERSION}"'),

@@ -67,6 +67,12 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Audit dependencies before installer build
+        run: npm audit --audit-level=high
+
+      - name: Verify secure tar and native source extraction compatibility
+        run: node tools/repro/runtime/tar8-compat-security-check.js
+
       - name: Build installer
         run: npm run ${{ matrix.script }}
         env:
@@ -90,6 +96,19 @@ jobs:
             if (-not ($files | Where-Object { $_.Name.EndsWith(".tar.xz") })) { throw "Missing Linux tar.xz for $artifact" }
             if (-not ($files | Where-Object { $_.Name.EndsWith(".deb") })) { throw "Missing Linux deb for $artifact" }
           }
+
+      - name: Verify packaged log migration and offline updater on the real installer
+        if: matrix.artifact == 'win_x64'
+        shell: pwsh
+        run: |
+          node tools/repro/runtime/run-electron-script.js --ensure-only
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tools/repro/runtime/log-fixture-launch.js packaged-log-policy out/win-unpacked/resources/app.asar
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installer = Get-ChildItem -Path out -File -Filter "hiprint_win_x64-*.exe" | Select-Object -First 1
+          if (-not $installer) { throw "Missing x64 release candidate" }
+          node tools/repro/updater/github-candidate-release-fixture.js $installer.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Smoke packaged main startup log
         if: matrix.artifact == 'win_x64'
