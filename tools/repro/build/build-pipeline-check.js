@@ -81,7 +81,7 @@ function main() {
   const rendererSmoke = read(
     "tools/repro/runtime/render-window-esm-smoke.js",
   );
-  const autoTagWorkflow = read(".github/workflows/plugin-bump.yml");
+  const autoTagWorkflow = read(".github/workflows/plugin-bump.yml").replace(/\r\n/g, "\n");
   const electronScriptRunner = read("tools/repro/runtime/run-electron-script.js");
   const packageBuildTargets = getPackageBuildTargets(scripts);
   const installerMatrixScripts = getWorkflowMatrixValues(
@@ -380,6 +380,8 @@ function main() {
       autoTagWorkflow.includes(
         "startsWith(github.event.head_commit.message, 'chore(release): client ')",
       ) &&
+      autoTagWorkflow.includes("run: npm ci --ignore-scripts --no-audit --no-fund") &&
+      autoTagWorkflow.indexOf("run: npm ci --ignore-scripts --no-audit --no-fund") < autoTagWorkflow.indexOf("run: npm audit --package-lock-only --audit-level=high") &&
       autoTagWorkflow.includes("npm audit --package-lock-only --audit-level=high") &&
       autoTagWorkflow.indexOf("npm audit --package-lock-only --audit-level=high") < autoTagWorkflow.indexOf("- name: Prepare client version"+String.fromCharCode(10)) &&
       autoTagWorkflow.includes("npm version patch --no-git-tag-version") &&
