@@ -77,6 +77,15 @@ try {
     });
   }
 
+  // With active rolling retention the default page sends NO UI time constraints.
+  const current = model.buildPrintLogsRequest({clientType: "", status: ""}, 1, 20, {});
+  const filters = model.buildPrintLogsRequest({clientType: "transit", status: "unknown"}, 2, 50, {});
+  if (JSON.stringify(current.condition) !== "[]" || JSON.stringify(current.params) !== "[]" ||
+      JSON.stringify(filters.condition) !== JSON.stringify(["clientType = ?", "status = ?"]) ||
+      JSON.stringify(filters.params) !== JSON.stringify(["transit", "unknown"])) {
+    fail(result, "retained-default-and-filter-payload", {current, filters});
+  }
+
   const request = model.buildPrintLogsRequest(
     {
       startTime: "2026-06-25T08:09:10",
@@ -93,9 +102,11 @@ try {
     "clientType = ?",
     "status = ?",
   ];
+  // datetime-local wall clock → SQLite UTC, independent of the workstation timezone.
+  const utc = s => new Date(s).toISOString().slice(0,19).replace("T"," ");
   const expectedParams = [
-    "2026-06-25 08:09:10",
-    "2026-06-25 18:19:20",
+    utc("2026-06-25T08:09:10"),
+    utc("2026-06-25T18:19:20"),
     "transit",
     "failed",
   ];

@@ -30,5 +30,6 @@ tools/database.sqlite
 /assets/set.html
 /assets/softwareLog.html
 /assets/assets/
+/assets/vendor/
 # unplugin-vue-components 在 vite build 时自动生成的组件类型声明
 /src/renderer/app/types/components.d.ts

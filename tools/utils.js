@@ -441,8 +441,16 @@ const SQLITE_MAX_VARIABLE_NUMBER = 999;
  * @return {void}
  */
 function queryPrintStatus(templateIds, onSuccess, onError) {
+  // Wait for the independent print schema and startup retention pass.
+  // The callback/socket protocol stays unchanged.
+  db.whenPrintReady().then(()=>readPrintStatus(templateIds,onSuccess,onError),onError);
+}
+function readPrintStatus(templateIds, onSuccess, onError) {
+  const { replayCodeSql } = require("../src/reprint-capability");
+  // Preserve the Socket contract (including raw UTC), but do not advertise discarded originals.
   const baseSelect =
-    "SELECT id, timestamp, socketId, clientType, printer, templateId, pageNum, status, rePrintAble, errorMessage FROM print_logs";
+    "SELECT id, timestamp, socketId, clientType, printer, templateId, pageNum, status, " +
+    "CASE WHEN (" + replayCodeSql + ")='READY' THEN 1 ELSE 0 END AS rePrintAble, errorMessage FROM print_logs";
   const orderBy = " ORDER BY timestamp DESC, id DESC";
 
   // Empty templateIds → return latest 20 records
@@ -603,15 +611,31 @@ function bindIppHandlers(socket, { label, includeReplyId }) {
   });
 }
 
-function enqueuePrintTask(data, socketId, clientType) {
-  PRINT_RUNNER.add((done) => {
-    data.socketId = socketId;
-    data.taskId = uuidv7();
-    data.clientType = clientType;
-    PRINT_WINDOW.webContents.send("print-new", data);
-    getAppWindow()?.webContents.send("printTask", true);
-    PRINT_RUNNER_DONE[data.taskId] = done;
+function queueWindowTask(data, socketId, clientType, channel, isRender) {
+  const { dispatchQueued, socketFor } = require("../src/print-task-lease");
+  const payload = { ...data, socketId, clientType, taskId: uuidv7(), pageNum: undefined };
+  return dispatchQueued({
+    runner: isRender ? RENDER_RUNNER : PRINT_RUNNER,
+    doneMap: isRender ? RENDER_RUNNER_DONE : PRINT_RUNNER_DONE,
+    channel, payload,
+    open: () => isRender ? require("../src/render").openWindow() : require("../src/print").openWindow(),
+    onBusy: busy => { if (!isRender) getAppWindow()?.webContents.send("printTask", busy); },
+    onFailure: (d, message, status) => {
+      const socket = socketFor(d);
+      const event = isRender ? ({ print:"render-print-error", pdf:"render-pdf-error", png:"render-jpeg-error" })[channel] : "error";
+      try {
+        if (!isRender || channel === "print") require("../src/print-log-writer").writePrintLog({
+          socketId:d.socketId,clientType:d.clientType,printer:d.printer,templateId:d.templateId,
+          data:d,pageNum:d.pageNum,status,rePrintAble:d.rePrintAble,errorMessage:message,omitPdfBlob:true,
+        });
+      } finally {
+        socket?.emit(event, {msg:message,templateId:d.templateId,replyId:d.replyId});
+      }
+    },
   });
+}
+function enqueuePrintTask(data, socketId, clientType) {
+  return queueWindowTask(data, socketId, clientType, "print-new", false);
 }
 
 function bindPrintTaskHandler(socket, clientType) {
@@ -621,13 +645,7 @@ function bindPrintTaskHandler(socket, clientType) {
 }
 
 function enqueueRenderTask(data, socketId, clientType, channel) {
-  RENDER_RUNNER.add((done) => {
-    data.socketId = socketId;
-    data.taskId = uuidv7();
-    data.clientType = clientType;
-    RENDER_WINDOW.webContents.send(channel, data);
-    RENDER_RUNNER_DONE[data.taskId] = done;
-  });
+  return queueWindowTask(data, socketId, clientType, channel, true);
 }
 
 function bindRenderTaskHandlers(socket, clientType) {
@@ -1026,6 +1044,8 @@ ${detail}`;
 }
 
 module.exports = {
+  enqueuePrintTask,
+  enqueueRenderTask,
   store,
   address: _address,
   initServeEvent,

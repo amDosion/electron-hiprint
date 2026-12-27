@@ -1,14 +1,16 @@
+import type { Component } from 'vue'
+
 export interface FormItem {
   label: string
   prop?: string
-  is: string
-  optionIs?: string
+  is: Component
+  optionIs?: Component
   attrs?: Record<string, unknown>
   event?: Record<string, (...args: unknown[]) => void>
   options?: Array<Record<string, unknown>>
   tips?: string
   span?: number
-  style?: Record<string, string>
+  section?: string
   content?: string
   display?: boolean
   rules?: unknown[]

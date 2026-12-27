@@ -58,6 +58,13 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": resolve(rendererRoot, "app"),
+      // bwip-js 的动态 bcid -> encoder 分发表包含全部 100+ 编码器，官方明确说明
+      // toSVG 无法树摇。完整实现由 build-renderer 复制为本地同源 vendor 脚本，
+      // 打印包在 bundle 内只连接到同步适配器，保留任意 bcid 的既有行为。
+      "bwip-js/browser": resolve(
+        rendererRoot,
+        "app/windows/render/bwip-js-browser-adapter.ts",
+      ),
     },
   },
   build: {
@@ -67,9 +74,25 @@ export default defineConfig({
     // tools/build-renderer.js 在构建前显式删除，避免内容哈希变更后残留陈旧 chunk。
     emptyOutDir: false,
     target: "es2020",
-    rollupOptions: {
+    rolldownOptions: {
       // 逐窗口单入口构建（见 pickInput 注释）：未列出的窗口保留 assets/ 下的静态 HTML 不被覆盖。
       input: pickInput(),
+      output: {
+        // 打印包含跨模块类继承与初始化副作用；手工分块时强制保持源码求值顺序，
+        // 防止基类尚未初始化就执行派生类定义。
+        strictExecutionOrder: true,
+        codeSplitting: {
+          groups: [
+            {
+              name: "print-engine",
+              test: /node_modules[\\/]@amdosion[\\/]vue3-print[\\/]/,
+              minSize: 20_000,
+              maxSize: 400_000,
+              priority: 20,
+            },
+          ],
+        },
+      },
     },
   },
 });

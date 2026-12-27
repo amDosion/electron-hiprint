@@ -1,4 +1,5 @@
 "use strict";
+require("./log-fixture-electron")(); // Isolated Electron test profile only.
 
 // console 状态 route 渲染冒烟（需真实 Electron）。
 // 经 app:// 加载已构建的 assets/console.html#/status，附真实 src/preload/console.js（暴露 hiprintIndex 桥），
@@ -77,8 +78,8 @@ app.whenReady().then(async () => {
     result.steps.push({ step: "did-fail-load", code, desc, url });
   });
   // 捕获渲染进程内的脚本错误（level 3 = error）
-  win.webContents.on("console-message", (_e, level, message) => {
-    if (level >= 3) result.consoleErrors.push(message);
+  win.webContents.on("console-message", (event) => {
+    if (event.level >= 3) result.consoleErrors.push(event.message);
   });
 
   try {

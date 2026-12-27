@@ -8,6 +8,7 @@ const sendChannels = new Set([
   "printToPDF",
   "print",
   "showMessageBox",
+  "renderError",
 ]);
 
 contextBridge.exposeInMainWorld("hiprintRender", {

@@ -47,7 +47,7 @@ function expectBridge(bridgeName, requiredText) {
       requiredText.every((text) => files.consolePreload.includes(text)),
     `CONSOLE-PRELOAD-${bridgeName.toUpperCase()}-BRIDGE-MISSING`,
     "high",
-    `src/preload/console.js should expose ${bridgeName} with the legacy-compatible methods/channels used by the console SPA.`,
+    `src/preload/console.js should expose ${bridgeName} with the business methods/channels used by the console SPA.`,
   );
 }
 
@@ -90,12 +90,14 @@ expectRoute("/settings/basic", "settingsBasic");
 expectRoute("/print-log", "printLog");
 expectRoute("/software-log", "softwareLog");
 
-expectBridge("hiprintPrintLog", [
-  '"request-logs"',
-  '"clear-logs"',
-  '"reprint"',
-  "onPrintLogs",
-]);
+const printLogChannels = ["print-log:query", "print-log:count", "print-log:clear", "print-log:reprint"];
+expectBridge("hiprintPrintLog", printLogChannels);
+expect(
+  !files.consolePreload.includes("onPrintLogs") && !files.consolePreload.includes('"request-logs"'),
+  "CONSOLE-PRINTLOG-BROADCAST-RETURNED",
+  "high",
+  "Print-log replies must be correlated invocations, never a page-shared broadcast.",
+);
 expectBridge("hiprintSoftwareLog", [
   '"software-log:list-dates"',
   '"software-log:read"',
@@ -105,21 +107,19 @@ expectBridge("hiprintSoftwareLog", [
 expectBridge("hiprintConsole", ['"console:navigate"', "onNavigate"]);
 
 expect(
-  /ipcMain\.on\("request-logs",\s*fetchPrintLogs\)/.test(files.consoleIpc) &&
-    /ipcMain\.on\("clear-logs",\s*clearPrintLogs\)/.test(files.consoleIpc) &&
-    /ipcMain\.on\("reprint",\s*rePrint\)/.test(files.consoleIpc),
+  files.consoleIpc.includes("registerPrintLogIpc();") &&
+    /ipcMain\.handle\(name,/.test(files.consoleIpc) &&
+    printLogChannels.every((channel) => files.consoleIpc.includes('register("' + channel + '"')),
   "CONSOLE-PRINTLOG-IPC-MISSING",
   "high",
-  "Console IPC should register the print-log request, clear, and reprint channels before the console view uses them.",
+  "Console IPC should register the print-log query, global count, clear, and reprint invocations before the console view uses them.",
 );
 
 expect(
   /ipcMain\.handle\("software-log:list-dates"/.test(files.consoleIpc) &&
     /ipcMain\.handle\("software-log:read"/.test(files.consoleIpc) &&
     /ipcMain\.handle\("software-log:clear"/.test(files.consoleIpc) &&
-    /ipcMain\.on\("software-log:open-folder",\s*openFolder\)/.test(
-      files.consoleIpc,
-    ),
+    /ipcMain\.on\("software-log:open-folder",\s*event\s*=>\s*\{[\s\S]{0,120}assertConsoleMainFrame\(event\)[\s\S]{0,90}openFolder\(\)/.test(files.consoleIpc),
   "CONSOLE-SOFTWARELOG-IPC-MISSING",
   "high",
   "Console IPC should register the software-log list/read/clear/open-folder channels before the console view uses them.",

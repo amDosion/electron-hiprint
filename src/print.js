@@ -1,455 +1,169 @@
 "use strict";
 
-const { app, BrowserWindow, ipcMain } = require("electron");
-const path = require("path");
-const os = require("os");
-const fs = require("fs");
+const { BrowserWindow, ipcMain } = require("electron");
+const path = require("path"),
+  os = require("os"),
+  fs = require("fs");
 const { printPdf, printPdfBlob } = require("./pdf-print");
 const { getFileAssetUrl } = require("./asset-url");
 const { store, getCurrentPrintStatusByName } = require("../tools/utils");
-const { getAppWindow } = require("./app-window");
 const { writePrintLog } = require("./print-log-writer");
-const { completePrintTask } = require("./runner-task");
+const { claimTask, socketFor } = require("./print-task-lease");
+const { printOptions, pdfOptions, submitNative } = require("./print-submit");
 const { resolvePrinterReadiness } = require("./printer-readiness-resolver");
 const {
   resolvePrintPageSize,
   withResolvedPageSize,
 } = require("./print-page-size");
-const {
-  getPrinterReadiness,
-  formatPrinterStatus,
-} = require("./printer-status");
-const dayjs = require("dayjs");
+const { formatPrinterStatus } = require("./printer-status");
 const { v7: uuidv7 } = require("uuid");
 
-/**
- * @description: 创建打印窗口
- * @return {BrowserWindow} PRINT_WINDOW 打印窗口
- */
-async function createPrintWindow() {
-  const windowOptions = {
-    width: 100, // 窗口宽度
-    height: 100, // 窗口高度
-    show: false, // 不显示
+function openWindow() {
+  if (
+    global.PRINT_WINDOW &&
+    !global.PRINT_WINDOW.hiprintRetired &&
+    !global.PRINT_WINDOW.isDestroyed()
+  )
+    return global.PRINT_WINDOW;
+  const win = (global.PRINT_WINDOW = new BrowserWindow({
+    width: 100,
+    height: 100,
+    show: false,
+    backgroundColor: "#fff",
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
       preload: path.join(__dirname, "preload/print.js"),
     },
-    // 为窗口设置背景色可能优化字体模糊问题
-    // https://www.electronjs.org/zh/docs/latest/faq#文字看起来很模糊这是什么原因造成的怎么解决这个问题呢
-    backgroundColor: "#fff",
+  }));
+  const handler = (event, data) => {
+    if (!win.isDestroyed() && event.sender === win.webContents)
+      return doPrint(event, data);
   };
-
-  // 创建打印窗口
-  PRINT_WINDOW = new BrowserWindow(windowOptions);
-
-  // 加载打印渲染进程页面
-  PRINT_WINDOW.webContents.loadURL(getFileAssetUrl("print.html"));
-
-  // 绑定窗口事件
-  initPrintEvent();
-
-  return PRINT_WINDOW;
+  ipcMain.on("do", handler);
+  win.once("closed", () => {
+    ipcMain.removeListener("do", handler);
+    if (global.PRINT_WINDOW === win) global.PRINT_WINDOW = null;
+  });
+  win.hiprintReady = win.webContents.loadURL(getFileAssetUrl("print.html"));
+  return win;
 }
 
-/**
- * @description: 绑定打印窗口事件
- * @return {Void}
- */
-function initPrintEvent() {
-  ipcMain.on("do", async (event, data) => {
-    let socket = null;
-    if (data.clientType === "local") {
-      socket = SOCKET_SERVER.sockets.sockets.get(data.socketId);
-    } else {
-      socket = SOCKET_CLIENT;
-    }
-    const { readiness, deviceName } = await resolvePrinterReadiness({
-      webContents: PRINT_WINDOW.webContents,
+async function awaitReadyAfterFile(lease, deviceName) {
+  // Existing PDF socket success means the printer is ready again. Bound the poll, no free-running interval.
+  for (let i = 0; i < 60 && lease.isAlive(); i++) {
+    await new Promise((r) => setTimeout(r, 1000));
+    if (!lease.isAlive()) return;
+    const { readiness } = await resolvePrinterReadiness({
+      webContents: lease.webContents,
+      data: { printer: deviceName },
+      store,
+      getStatusByName: getCurrentPrintStatusByName,
+    });
+    if (readiness.ready) return;
+  }
+  if (lease.isAlive()) throw Error("文件已提交，打印机状态未确认");
+}
+
+async function doPrint(event, reply) {
+  const lease = claimTask(global.PRINT_RUNNER_DONE, reply, event, "print-new");
+  if (!lease) return;
+  // Trusted host options/content come from the queue; the renderer only reports actual measured pages.
+  lease.setMeasuredPages(reply.pageNum);
+  const data = { ...lease.payload };
+  const socket = socketFor(data);
+  const type = String(data.type || "html").toLowerCase();
+  let deviceName = data.printer,
+    status = "success",
+    message = "",
+    temp;
+  try {
+    if (reply.renderError) throw Error("没有可打印的页面内容");
+    const result = await resolvePrinterReadiness({
+      webContents: lease.webContents,
       data,
       store,
       getStatusByName: getCurrentPrintStatusByName,
     });
-
-    const logPrintResult = (status, errorMessage = "") => {
-      writePrintLog({
-        socketId: socket?.id,
-        clientType: data.clientType,
-        printer: deviceName,
-        templateId: data.templateId,
-        data,
-        pageNum: data.pageNum,
-        status,
-        rePrintAble: data.rePrintAble,
-        errorMessage,
-        omitPdfBlob: true,
-      });
-    };
-
-    if (!readiness.ready) {
-      const statusText = formatPrinterStatus(readiness);
-      console.log(
-        `${data.replyId ? "中转服务" : "插件端"} ${socket?.id} 模板 【${
-          data.templateId
-        }】 打印失败，打印机异常，打印机：${deviceName}, 打印机状态：${statusText}`,
+    if (!lease.isAlive()) return;
+    deviceName = result.deviceName;
+    if (!result.readiness.ready)
+      throw Error("打印机异常：" + formatPrinterStatus(result.readiness));
+    const size = await resolvePrintPageSize(lease.webContents, data);
+    if (!lease.isAlive()) return;
+    const options = withResolvedPageSize(data, size);
+    if (type === "pdf") {
+      const pdf = await lease.webContents.printToPDF(pdfOptions(data, size));
+      if (!lease.isAlive()) return;
+      const target = path.join(
+        store.get("pdfPath") || os.tmpdir(),
+        "hiprint",
+        uuidv7() + ".pdf",
       );
-      logPrintResult("failed", `打印机异常：${statusText}`);
-      socket &&
-        socket.emit("error", {
-          msg: deviceName + "打印机异常",
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, pdf, { flag: "wx" });
+      temp = target;
+      await printPdf(temp, deviceName, options, lease.markSubmitted);
+    } else if (type === "url_pdf") {
+      await printPdf(data.pdf_path, deviceName, options, lease.markSubmitted);
+      if (socket && lease.isAlive())
+        await awaitReadyAfterFile(lease, deviceName).catch(() => {
+          throw Object.assign(
+            Error("文件已提交，打印机状态未确认，请人工核对，勿自动重试"),
+            { unknown: true },
+          );
+        });
+    } else if (type === "blob_pdf") {
+      if (!data.pdf_blob) throw Error("blob_pdf 类型打印缺少原件");
+      const { pdf_blob: blob, ...safeOptions } = options;
+      await printPdfBlob(blob, deviceName, safeOptions, lease.markSubmitted);
+      if (socket && lease.isAlive())
+        await awaitReadyAfterFile(lease, deviceName).catch(() => {
+          throw Object.assign(
+            Error("文件已提交，打印机状态未确认，请人工核对，勿自动重试"),
+            { unknown: true },
+          );
+        });
+    } else if (type === "html" || type === "print") {
+      await submitNative(lease, printOptions(data, deviceName, size));
+    } else throw Error("不支持的打印类型");
+  } catch (e) {
+    status = e?.unknown ? "unknown" : "failed";
+    message = String(e?.message || e?.msg || e || "打印失败");
+  } finally {
+    if (temp) {
+      try {
+        fs.unlinkSync(temp);
+      } catch {}
+    }
+    if (lease.isAlive()) {
+      try {
+        writePrintLog({
+          socketId: data.socketId,
+          clientType: data.clientType,
+          printer: deviceName,
+          templateId: data.templateId,
+          data,
+          pageNum: data.pageNum,
+          status,
+          rePrintAble: data.rePrintAble,
+          errorMessage: message,
+          omitPdfBlob: true,
+        });
+        socket?.emit(status === "success" ? "success" : "error", {
+          msg: message || "打印成功",
           templateId: data.templateId,
           replyId: data.replyId,
         });
-      completePrintTask(data, {
-        doneMap: PRINT_RUNNER_DONE,
-        runner: PRINT_RUNNER,
-        getAppWindow,
-      });
-      return;
-    }
-
-    const effectivePageSize = await resolvePrintPageSize(
-      PRINT_WINDOW.webContents,
-      data,
-    );
-    const printData = withResolvedPageSize(data, effectivePageSize);
-
-    // pdf 打印
-    let isPdf = data.type && `${data.type}`.toLowerCase() === "pdf";
-    if (isPdf) {
-      const pdfPath = path.join(
-        store.get("pdfPath") || os.tmpdir(),
-        "hiprint",
-        dayjs().format(`YYYY_MM_DD HH_mm_ss_`) + `${uuidv7()}.pdf`,
-      );
-      fs.mkdirSync(path.dirname(pdfPath), {
-        recursive: true,
-      });
-      PRINT_WINDOW.webContents
-        .printToPDF({
-          landscape: data.landscape ?? false, // 横向打印
-          displayHeaderFooter: data.displayHeaderFooter ?? false, // 显示页眉页脚
-          printBackground: data.printBackground ?? true, // 打印背景色
-          scale: data.scale ?? 1, // 渲染比例 默认 1
-          pageSize: effectivePageSize,
-          margins: data.margins ?? {
-            marginType: "none",
-          }, // 边距
-          pageRanges: data.pageRanges, // 打印页数范围
-          headerTemplate: data.headerTemplate, // 页头模板 (html)
-          footerTemplate: data.footerTemplate, // 页脚模板 (html)
-          preferCSSPageSize: data.preferCSSPageSize ?? false,
-        })
-        .then((pdfData) => {
-          fs.writeFileSync(pdfPath, pdfData);
-          printPdf(pdfPath, deviceName, printData)
-            .then(() => {
-              console.log(
-                `${data.replyId ? "中转服务" : "插件端"} ${socket?.id} 模板 【${
-                  data.templateId
-                }】 打印成功，打印类型：PDF，打印机：${deviceName}，页数：${
-                  data.pageNum
-                }`,
-              );
-              if (socket) {
-                const result = {
-                  msg: "打印成功",
-                  templateId: data.templateId,
-                  replyId: data.replyId,
-                };
-                socket.emit("success", result);
-              }
-              logPrintResult("success");
-            })
-            .catch((err) => {
-              console.log(
-                `${data.replyId ? "中转服务" : "插件端"} ${socket?.id} 模板 【${
-                  data.templateId
-                }】 打印失败，打印类型：PDF，打印机：${deviceName}，原因：${
-                  err.message
-                }`,
-              );
-              socket &&
-                socket.emit("error", {
-                  msg: "打印失败: " + err.message,
-                  templateId: data.templateId,
-                  replyId: data.replyId,
-                });
-              logPrintResult("failed", err.message);
-            })
-            .finally(() => {
-              // 删除临时 PDF 文件，避免 pdfPath/hiprint 目录无限堆积
-              try {
-                fs.unlinkSync(pdfPath);
-              } catch (_) {}
-              completePrintTask(data, {
-                doneMap: PRINT_RUNNER_DONE,
-                runner: PRINT_RUNNER,
-                getAppWindow,
-              });
-            });
-        })
-        .catch((err) => {
-          // printToPDF 自身拒绝（渲染进程崩溃、非法 pageSize、磁盘满等）：
-          // 若不在此兜底，PRINT_RUNNER_DONE 永不调用 → 打印队列对后续任务永久死锁
-          console.log(
-            `${data.replyId ? "中转服务" : "插件端"} ${socket?.id} 模板 【${
-              data.templateId
-            }】 PDF 生成失败，打印机：${deviceName}，原因：${err?.message}`,
-          );
-          socket &&
-            socket.emit("error", {
-              msg: "PDF生成失败: " + (err?.message || err),
-              templateId: data.templateId,
-              replyId: data.replyId,
-            });
-          logPrintResult("failed", err?.message || String(err));
-          completePrintTask(data, {
-            doneMap: PRINT_RUNNER_DONE,
-            runner: PRINT_RUNNER,
-            getAppWindow,
-          });
-        });
-      return;
-    }
-    // url_pdf 打印
-    const isUrlPdf = data.type && `${data.type}`.toLowerCase() === "url_pdf";
-    if (isUrlPdf) {
-      printPdf(data.pdf_path, deviceName, printData)
-        .then(() => {
-          console.log(
-            `${data.replyId ? "中转服务" : "插件端"} ${socket?.id} 模板 【${
-              data.templateId
-            }】 打印成功，打印类型：URL_PDF，打印机：${deviceName}，页数：${
-              data.pageNum
-            }`,
-          );
-          if (socket) {
-            checkPrinterStatus(deviceName, () => {
-              const result = {
-                msg: "打印成功",
-                templateId: data.templateId,
-                replyId: data.replyId,
-              };
-              socket.emit("success", result);
-            });
-          }
-          logPrintResult("success");
-        })
-        .catch((err) => {
-          console.log(
-            `${data.replyId ? "中转服务" : "插件端"} ${socket?.id} 模板 【${
-              data.templateId
-            }】 打印失败，打印类型：URL_PDF，打印机：${deviceName}，原因：${
-              err.message
-            }`,
-          );
-          socket &&
-            socket.emit("error", {
-              msg: "打印失败: " + err.message,
-              templateId: data.templateId,
-              replyId: data.replyId,
-            });
-          logPrintResult("failed", err.message);
-        })
-        .finally(() => {
-          completePrintTask(data, {
-            doneMap: PRINT_RUNNER_DONE,
-            runner: PRINT_RUNNER,
-            getAppWindow,
-          });
-        });
-      return;
-    }
-
-    // blob_pdf 打印 - 直接接收二进制PDF数据
-    const isBlobPdf = data.type && `${data.type}`.toLowerCase() === "blob_pdf";
-    if (isBlobPdf) {
-      // 验证必要参数
-      if (!data.pdf_blob) {
-        const errorMsg = "blob_pdf类型打印缺少pdf_blob参数";
-        console.log(
-          `${data.replyId ? "中转服务" : "插件端"} ${socket?.id} 模板 【${
-            data.templateId
-          }】 打印失败，原因：${errorMsg}`,
-        );
-        socket &&
-          socket.emit("error", {
-            msg: errorMsg,
-            templateId: data.templateId,
-            replyId: data.replyId,
-        });
-        logPrintResult("failed", errorMsg);
-        completePrintTask(data, {
-          doneMap: PRINT_RUNNER_DONE,
-          runner: PRINT_RUNNER,
-          getAppWindow,
-        });
-        return;
+        console.log(status === "success" ? "打印任务完成" : "打印任务失败");
+      } finally {
+        lease.complete();
       }
-      let pdfBlob = data.pdf_blob;
-      delete data.pdf_blob;
-      printPdfBlob(
-        pdfBlob,
-        deviceName,
-        withResolvedPageSize(data, effectivePageSize),
-      )
-        .then(() => {
-          console.log(
-            `${data.replyId ? "中转服务" : "插件端"} ${socket?.id} 模板 【${
-              data.templateId
-            }】 打印成功，打印类型：BLOB_PDF，打印机：${deviceName}，页数：${
-              data.pageNum
-            }`,
-          );
-          if (socket) {
-            checkPrinterStatus(deviceName, () => {
-              const result = {
-                msg: "打印成功",
-                templateId: data.templateId,
-                replyId: data.replyId,
-              };
-              socket.emit("success", result);
-            });
-          }
-          logPrintResult("success");
-        })
-        .catch((err) => {
-          console.log(
-            `${data.replyId ? "中转服务" : "插件端"} ${socket?.id} 模板 【${
-              data.templateId
-            }】 打印失败，打印类型：BLOB_PDF，打印机：${deviceName}，原因：${
-              err.message
-            }`,
-          );
-          socket &&
-            socket.emit("error", {
-              msg: "打印失败: " + err.message,
-              templateId: data.templateId,
-              replyId: data.replyId,
-            });
-          logPrintResult("failed", err.message);
-        })
-        .finally(() => {
-          completePrintTask(data, {
-            doneMap: PRINT_RUNNER_DONE,
-            runner: PRINT_RUNNER,
-            getAppWindow,
-          });
-        });
-      return;
     }
-    // 打印 详见https://www.electronjs.org/zh/docs/latest/api/web-contents
-    PRINT_WINDOW.webContents.print(
-      {
-        silent: data.silent ?? true, // 静默打印
-        printBackground: data.printBackground ?? true, // 是否打印背景
-        deviceName: deviceName, // 打印机名称
-        color: data.color ?? true, // 是否打印颜色
-        margins: data.margins ?? {
-          marginType: "none",
-        }, // 边距
-        landscape: data.landscape ?? false, // 是否横向打印
-        scaleFactor: data.scaleFactor ?? 100, // 打印缩放比例
-        pagesPerSheet: data.pagesPerSheet ?? 1, // 每张纸的页数
-        collate: data.collate ?? true, // 是否排序
-        copies: data.copies ?? 1, // 打印份数
-        pageRanges: data.pageRanges ?? {}, // 打印页数
-        duplexMode: data.duplexMode, // 打印模式 simplex,shortEdge,longEdge
-        dpi: data.dpi ?? 300, // 打印机DPI
-        header: data.header, // 打印头
-        footer: data.footer, // 打印尾
-        pageSize: effectivePageSize, // 打印纸张
-      },
-      (success, failureReason) => {
-        if (success) {
-          console.log(
-            `${data.replyId ? "中转服务" : "插件端"} ${socket?.id} 模板 【${
-              data.templateId
-            }】 打印成功，打印类型 HTML，打印机：${deviceName}，页数：${
-              data.pageNum
-            }`,
-          );
-          logPrintResult("success");
-        } else {
-          console.log(
-            `${data.replyId ? "中转服务" : "插件端"} ${socket?.id} 模板 【${
-              data.templateId
-            }】 打印失败，打印类型 HTML，打印机：${deviceName}，原因：${failureReason}`,
-          );
-          logPrintResult("failed", failureReason);
-        }
-        if (socket) {
-          if (success) {
-            const result = {
-              msg: "打印成功",
-              templateId: data.templateId,
-              replyId: data.replyId,
-            };
-            socket.emit("success", result);
-          } else {
-            socket.emit("error", {
-              msg: failureReason,
-              templateId: data.templateId,
-              replyId: data.replyId,
-            });
-          }
-        }
-        completePrintTask(data, {
-          doneMap: PRINT_RUNNER_DONE,
-          runner: PRINT_RUNNER,
-          getAppWindow,
-        });
-      },
-    );
-  });
+  }
 }
-
-function checkPrinterStatus(deviceName, callback) {
-  // 最大轮询次数，避免打印机被拔除/移除后 printer 始终 undefined 导致 interval 永久空转（资源泄漏）
-  const MAX_ATTEMPTS = 60;
-  let attempts = 0;
-  const intervalId = setInterval(() => {
-    if (++attempts > MAX_ATTEMPTS) {
-      clearInterval(intervalId);
-      console.log(
-        `Printer ${deviceName} status check timed out after ${MAX_ATTEMPTS} attempts`,
-      );
-      return;
-    }
-    PRINT_WINDOW.webContents
-      .getPrintersAsync()
-      .then((printers) => {
-        const readiness = getPrinterReadiness({
-          platform: process.platform,
-          printers,
-          printerName: deviceName,
-          getStatusByName: getCurrentPrintStatusByName,
-        });
-        console.log(`current printer: ${JSON.stringify(readiness)}`);
-        if (readiness.ready) {
-          callback && callback();
-          clearInterval(intervalId); // Stop polling when status is 0
-          console.log(
-            `Printer ${deviceName} is now ready (${formatPrinterStatus(
-              readiness,
-            )})`,
-          );
-          // You can add any additional logic here for when the printer is ready
-        }
-      })
-      .catch((error) => {
-        clearInterval(intervalId); // Also clear interval on error
-        console.log(`Error checking printer status: ${error}`);
-      });
-  }, 1000); // Check every 1 second (adjust interval as needed)
-
-  return intervalId; // Return the interval ID in case you need to cancel it externally
-}
-
 module.exports = async () => {
-  // 创建打印窗口
-  await createPrintWindow();
+  await openWindow().hiprintReady;
 };
+module.exports.openWindow = openWindow;

@@ -48,14 +48,14 @@ function countPlaceholders(fragment) {
 }
 
 function isAllowedFragment(fragment) {
-  if (fragment === TIMESTAMP_RANGE) return true;
+  if ([TIMESTAMP_RANGE, 'timestamp >= ?', 'timestamp <= ?'].includes(fragment)) return true;
   const matched = /^([A-Za-z]+) = \?$/.exec(fragment);
   return Boolean(matched && EQUALITY_COLUMNS.has(matched[1]));
 }
 
 function toPositiveInt(value, fallback, max) {
   const parsed = Math.floor(Number(value));
-  if (!Number.isFinite(parsed) || parsed < 1) return fallback;
+  if (!Number.isSafeInteger(parsed) || parsed < 1) return fallback;
   return typeof max === "number" ? Math.min(parsed, max) : parsed;
 }
 
@@ -66,6 +66,9 @@ function toPositiveInt(value, fallback, max) {
  */
 function buildSafeLogQuery(payload = {}) {
   const { condition, params, page, sort } = payload;
+  if ((condition !== undefined && !Array.isArray(condition)) || (params !== undefined && !Array.isArray(params))) {
+    throw new Error("查询条件必须是数组");
+  }
   const fragments = Array.isArray(condition) ? condition : [];
   const safeParams = Array.isArray(params) ? params : [];
 
@@ -79,6 +82,26 @@ function buildSafeLogQuery(payload = {}) {
   if (expectedParams !== safeParams.length) {
     throw new Error("查询参数数量与条件占位符不匹配");
   }
+
+  let k = 0, lower = null, upper = null;
+  for (const fragment of fragments) {
+    const n = countPlaceholders(fragment);
+    const values = safeParams.slice(k, k + n);
+    k += n;
+    if (fragment.startsWith("timestamp ")) {
+      for (const v of values) {
+        const d = typeof v === "string" && /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(v)
+          ? new Date(v.replace(" ", "T")+"Z") : null;
+        if (!d || !Number.isFinite(d.valueOf()) || d.toISOString().slice(0,19).replace("T"," ") !== v)
+          throw Error("UTC 查询时间格式无效");
+      }
+      if (fragment.includes(">=")) lower = values[0];
+      if (fragment.includes("<=")) upper = values[n - 1];
+    } else if (!values.every(v => typeof v === "string" || typeof v === "number" && Number.isFinite(v))) {
+      throw Error("查询值无效");
+    }
+  }
+  if (lower && upper && upper < lower) throw Error("结束时间早于开始时间");
 
   const whereClause = fragments.length
     ? ` WHERE ${fragments.join(" AND ")}`
@@ -95,7 +118,7 @@ function buildSafeLogQuery(payload = {}) {
     orderBy =
       sort.prop === "timestamp"
         ? ` ORDER BY timestamp ${direction}, id ${direction}`
-        : ` ORDER BY ${sort.prop} ${direction}`;
+        : sort.prop === "id" ? ` ORDER BY id ${direction}` : ` ORDER BY ${sort.prop} ${direction}, id ${direction}`;
   }
 
   const limit = toPositiveInt(
@@ -104,7 +127,7 @@ function buildSafeLogQuery(payload = {}) {
     MAX_PAGE_SIZE,
   );
   const currentPage = toPositiveInt(page && page.currentPage, 1);
-  const offset = (currentPage - 1) * limit;
+  const offset = Math.min(currentPage - 1, Math.floor(Number.MAX_SAFE_INTEGER / limit) - 1) * limit;
 
   return { whereClause, params: safeParams, orderBy, limit, offset };
 }

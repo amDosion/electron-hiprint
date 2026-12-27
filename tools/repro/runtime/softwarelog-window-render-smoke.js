@@ -1,4 +1,6 @@
 "use strict";
+// Use node tools/repro/runtime/log-fixture-launch.js; refuse installed data/profile.
+const {s: fixture} = require("./log-fixture-electron")();
 
 // 软件日志 route 渲染冒烟（需真实 Electron）。
 // 经 app:// 加载已构建的 assets/console.html#/software-log，附真实 src/preload/console.js（暴露 hiprintSoftwareLog 桥）。
@@ -41,14 +43,14 @@ ipcMain.on("hiprint:settings-snapshot", (event) => {
 // 软件日志桥经 invoke 取数据：列出日期 + 读取某日日志。给出可断言的真实负载。
 ipcMain.handle("software-log:list-dates", () => ["2026-06-10", "2026-06-09"]);
 ipcMain.handle("software-log:read", (_event, date) => ({
-  file: String(date),
+  file: String(date), total:4,matched:4,page:1,pageSize:100,snapshotId:4,
   truncated: false,
   lines: [
-    { ts: "2026-06-10 10:00:00", level: "info", msg: "服务已启动" },
-    { ts: "2026-06-10 10:00:01", level: "warn", msg: "端口占用，重试中" },
-    { ts: "2026-06-10 10:00:02", level: "error", msg: "连接失败" },
+    { id: 1, ts: "2026-06-10 10:00:00", level: "info", msg: "服务已启动" },
+    { id: 2, ts: "2026-06-10 10:00:01", level: "warn", msg: "端口占用，重试中" },
+    { id: 3, ts: "2026-06-10 10:00:02", level: "error", msg: "连接失败" },
     {
-      ts: "2026-06-10 10:00:03",
+      id: 4, ts: "2026-06-10 10:00:03",
       level: "error",
       msg:
         "Error: " +
@@ -99,8 +101,8 @@ app.whenReady().then(async () => {
     result.failed = true;
     result.steps.push({ step: "did-fail-load", code, desc, url });
   });
-  win.webContents.on("console-message", (_e, level, message) => {
-    if (level >= 3) result.consoleErrors.push(message);
+  win.webContents.on("console-message", (event) => {
+    if (event.level >= 3) result.consoleErrors.push(event.message);
   });
 
   try {

@@ -1,4 +1,6 @@
 "use strict";
+// Use node tools/repro/runtime/log-fixture-launch.js; refuse installed data/profile.
+const {s: fixture} = require("./log-fixture-electron")();
 
 // 打印日志窗口 SFC 渲染冒烟（需真实 Electron）。
 // 经 app:// 加载已构建的 assets/console.html#/print-log，附真实 src/preload/console.js（暴露 hiprintPrintLog 桥），
@@ -16,17 +18,7 @@ const electron = require("electron");
 const { app, BrowserWindow, ipcMain } = electron;
 
 app.getAppPath = () => REPO_ROOT;
-const USER_DATA_DIR = path.join(
-  os.tmpdir(),
-  `electron-hiprint-printlog-smoke-${process.pid}`,
-);
-fs.mkdirSync(USER_DATA_DIR, { recursive: true });
-app.setPath("userData", USER_DATA_DIR);
-app.once("will-quit", () => {
-  fs.rmSync(USER_DATA_DIR, { recursive: true, force: true });
-});
-
-// console.js preload 在加载时 sendSync 同步取主标题、版本、设置快照与 rePrint 开关。
+// The launcher owns temporary profile and cleanup.
 ipcMain.on("hiprint:store-get", (event, key) => {
   if (key === "mainTitle") event.returnValue = "Electron-hiprint";
   else if (key === "rePrint") event.returnValue = 1;
@@ -52,9 +44,7 @@ ipcMain.on("hiprint:settings-snapshot", (event) => {
     exportDirectory: { enabled: false },
   };
 });
-ipcMain.on("request-logs", (event) => {
-  event.sender.send("print-logs", { rows: [], total: 0 });
-});
+ipcMain.handle("print-log:query", () => ({ok:true,currentPage:1,rows:[],total:0}));
 
 const {
   registerAssetSchemeAsPrivileged,
@@ -115,7 +105,7 @@ app.whenReady().then(async () => {
       out.hasBridge = typeof window.hiprintPrintLog === 'object' && window.hiprintPrintLog !== null;
       const appEl = document.querySelector('#app');
       out.appChildCount = appEl ? appEl.children.length : -1;
-      // 打印记录已去 element-plus，改用原生 <table> + 手写分页 + 原生 <select>/datetime-local（见 App.vue 注释）。
+      // 打印记录已去 element-plus，改用原生 <table> + 手写分页 + 原生连接类型/状态 <select>（按最新产品要求无时间筛选）（见 App.vue 注释）。
       out.hasSearchForm = !!document.querySelector('.search-form');
       out.hasTable = !!document.querySelector('.table-wrap table.table');
       out.headerCells = document.querySelectorAll('.table-wrap table.table thead th').length;
@@ -135,13 +125,10 @@ app.whenReady().then(async () => {
       }
       out.selectCount = document.querySelectorAll('.search-form select.pl-select').length;
       out.dateInputCount = document.querySelectorAll('.search-form input[type="datetime-local"]').length;
-      out.hasDatePicker = out.dateInputCount >= 2;
-      out.timeLabels = Array.from(document.querySelectorAll('.filter-time .time-placeholder')).map((el) => el.textContent.trim());
-      out.timeSeparatorText = (document.querySelector('.filter-time .dt-sep') || {}).textContent || '';
-      out.emptyDateInputsHideNativePlaceholder = Array.from(document.querySelectorAll('.filter-time input[type="datetime-local"]')).every((input) => {
-        const style = getComputedStyle(input);
-        return input.classList.contains('is-empty') && style.color === 'rgba(0, 0, 0, 0)';
-      });
+      out.hasDatePicker = out.dateInputCount !== 0;
+      out.filterNames = Array.from(document.querySelectorAll('.search-form select.pl-select')).map(el => el.getAttribute('aria-label'));
+      out.obsoleteRangeElements = document.querySelectorAll('.search-form .filter-time,.search-form .time-range,.search-form .time-placeholder,.search-form .dt-sep,.search-form [aria-label=\"开始时间\"],.search-form [aria-label=\"结束时间\"]').length;
+      out.retentionNote = document.querySelector('.retention-note')?.textContent.trim();
       return out;
     })()`);
     result.probe = probe;
@@ -189,7 +176,7 @@ app.whenReady().then(async () => {
         got: probe.headerCells,
       });
     }
-    if (probe.selectCount !== 2 || !probe.hasDatePicker) {
+    if (probe.selectCount !== 2 || probe.hasDatePicker || probe.obsoleteRangeElements !== 0 || JSON.stringify(probe.filterNames) !== JSON.stringify(["连接类型", "状态"])) {
       result.failed = true;
       result.steps.push({
         step: "form-controls-wrong",
@@ -204,18 +191,9 @@ app.whenReady().then(async () => {
         got: probe.searchBtnText,
       });
     }
-    if (
-      JSON.stringify(probe.timeLabels) !== JSON.stringify(["开始时间", "结束时间"]) ||
-      String(probe.timeSeparatorText).trim() !== "-" ||
-      probe.emptyDateInputsHideNativePlaceholder !== true
-    ) {
+    if (probe.retentionNote !== "最多保留 24 小时 · 32 MiB") {
       result.failed = true;
-      result.steps.push({
-        step: "time-range-labels-wrong",
-        labels: probe.timeLabels,
-        separator: probe.timeSeparatorText,
-        hideNativePlaceholder: probe.emptyDateInputsHideNativePlaceholder,
-      });
+      result.steps.push({ step: "retention-note-wrong", value:probe.retentionNote });
     }
     if (
       !probe.searchBtnStyle ||

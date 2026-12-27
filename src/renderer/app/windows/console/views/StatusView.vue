@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { Printer, View, Setting, DocumentCopy } from '@element-plus/icons-vue'
+import { View, Setting, DocumentCopy } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { requireBridge } from '@/shared/bridge'
 
@@ -76,32 +76,38 @@ function updateConnectionStatus(arg: unknown): void {
   }
 }
 
+const unsubscribers: Array<() => void> = []
+function listen(channel: Parameters<typeof ipc.on>[0], callback: IpcListener) {
+  unsubscribers.push(ipc.on(channel, callback))
+}
+onBeforeUnmount(() => { for (const unsubscribe of unsubscribers.splice(0)) unsubscribe() })
+
 onMounted(() => {
-  ipc.send('getMachineId')
-  ipc.on('machineId', (_event, arg) => {
+  listen('machineId', (_event, arg) => {
     deviceId.value = String(arg ?? '')
   })
-  ipc.send('getAddress')
-  ipc.on('address', (_event, arg) => {
+  listen('address', (_event, arg) => {
     const a = (arg ?? {}) as { ip?: string; port?: number; mac?: string }
     // ip 兜底：无可用网卡时主进程 address.ip() 可能返回 undefined，避免渲染出 http://undefined:port
     const ip = a.ip || '127.0.0.1'
     ipAddress.value = `http://${ip}:${a.port || 17521}`
     macAddress.value = a.mac || ''
   })
-  ipc.on('serverConnection', (_event, arg) => {
+  listen('serverConnection', (_event, arg) => {
     socketActiveNum.value = Number(arg) || 0
   })
-  ipc.on('printTask', (_event, arg) => {
+  listen('printTask', (_event, arg) => {
     printing.value = Boolean(arg)
   })
-  ipc.on('clientConnection', (_event, arg) => {
+  listen('clientConnection', (_event, arg) => {
     transitActiveFlag.value = Boolean(arg)
     if (arg) transitErrorMessage.value = ''
   })
-  ipc.on('connectionStatus', (_event, arg) => {
+  listen('connectionStatus', (_event, arg) => {
     updateConnectionStatus(arg)
   })
+  ipc.send('getMachineId')
+  ipc.send('getAddress')
   ipc.send('getConnectionStatus')
 })
 </script>
@@ -111,29 +117,29 @@ onMounted(() => {
     <div class="container">
       <!-- 顶栏：品牌 + 常驻状态胶囊 + 隐私切换 + 设置 -->
       <div class="app-topbar">
-        <div class="app-logo"><el-icon><Printer /></el-icon></div>
-        <div class="app-brand">hiPrint 打印服务</div>
+        <h1 class="page-title">连接状态</h1>
         <div class="app-topbar-spacer"></div>
         <div class="status-pill"><span class="dot"></span>运行中</div>
-        <el-icon
-          class="privateIcon"
-          :class="{ hidden: !displayPrivate }"
-          :title="displayPrivate ? '隐藏重要数据' : '显示重要数据'"
-          @click="handleTriggerView"
-        ><View /></el-icon>
-        <el-icon class="setIcon" title="进入设置" @click="openSetting"><Setting /></el-icon>
+        <button type="button" class="privateIcon" :class="{ hidden: displayPrivate }"
+          aria-label="显示重要数据" :aria-pressed="!displayPrivate"
+          :title="displayPrivate ? '显示重要数据' : '隐藏重要数据'" @click="handleTriggerView">
+          <el-icon aria-hidden="true"><View /></el-icon>
+        </button>
+        <button type="button" class="setIcon" aria-label="进入设置" title="进入设置" @click="openSetting">
+          <el-icon aria-hidden="true"><Setting /></el-icon>
+        </button>
       </div>
 
       <div class="app-body">
         <!-- 服务地址（最高频操作） -->
         <div class="hero-card">
           <div class="hero-main">
-            <div class="field-label">服务地址 SERVICE URL</div>
-            <span class="hero-value" :title="privateData(ipAddress)" @click="handleCopy(ipAddress)">
+            <div class="field-label">服务地址</div>
+            <button type="button" aria-label="复制服务地址" :disabled="!ipAddress" class="hero-value" :title="privateData(ipAddress)" @click="handleCopy(ipAddress)">
               {{ privateData(ipAddress) }}
-            </span>
+            </button>
           </div>
-          <span class="copy-hint" @click="handleCopy(ipAddress)"><el-icon><DocumentCopy /></el-icon>复制</span>
+          <button type="button" aria-label="复制服务地址" :disabled="!ipAddress" class="copy-hint" @click="handleCopy(ipAddress)"><el-icon><DocumentCopy /></el-icon>复制</button>
         </div>
 
         <!-- 状态网格 -->
@@ -168,9 +174,9 @@ onMounted(() => {
           <div class="tile">
             <div class="tile-body">
               <div class="tile-label">设备编号</div>
-              <div class="tile-value is-mono" :title="privateData(deviceId)" @click="handleCopy(deviceId)">
+              <button type="button" aria-label="复制设备编号" :disabled="!deviceId" class="tile-value is-mono" :title="privateData(deviceId)" @click="handleCopy(deviceId)">
                 {{ privateData(deviceId) }}
-              </div>
+              </button>
             </div>
           </div>
         </div>
@@ -178,9 +184,9 @@ onMounted(() => {
 
       <!-- 底栏：MAC + 版本 -->
       <div class="app-footer">
-        <span class="footer-mac" :title="privateData(macAddress)" @click="handleCopy(macAddress)">
+        <button type="button" aria-label="复制 MAC 地址" :disabled="!macAddress" class="footer-mac" :title="privateData(macAddress)" @click="handleCopy(macAddress)">
           MAC&nbsp;&nbsp;{{ privateData(macAddress) }}
-        </span>
+        </button>
         <span class="footer-ver">v{{ version }}</span>
       </div>
     </div>
@@ -198,6 +204,19 @@ onMounted(() => {
   overflow: hidden;
 }
 
+.cv-status button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  max-width: 100%;
+}
+.cv-status button:focus-visible { outline: 2px solid var(--c-brand); outline-offset: 2px; }
+.cv-status button:disabled { cursor: default; }
+
 .cv-status .container {
   width: 100%;
   height: 100%;
@@ -212,30 +231,9 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 10px;
-  height: 56px;
-  padding: 0 18px;
-  background: var(--c-card);
-  border-bottom: 1px solid var(--c-border);
-  box-sizing: border-box;
+  margin-bottom: 14px;
 }
-.cv-status .app-logo {
-  width: 30px;
-  height: 30px;
-  flex: 0 0 30px;
-  border-radius: var(--r-ctrl);
-  background: linear-gradient(135deg, #4f7bff 0%, #3358e0 100%);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #fff;
-  font-size: 16px;
-}
-.cv-status .app-brand {
-  font-size: 15px;
-  font-weight: 700;
-  color: var(--c-text);
-  white-space: nowrap;
-}
+.cv-status .page-title { margin: 0; }
 .cv-status .app-topbar-spacer {
   flex: 1 1 auto;
 }
@@ -289,7 +287,7 @@ onMounted(() => {
 
 /* ---- 主体 ---- */
 .cv-status .app-body {
-  padding: 16px 18px 12px;
+  padding: 0 0 16px;
   box-sizing: border-box;
 }
 
@@ -299,7 +297,8 @@ onMounted(() => {
   align-items: center;
   background: var(--c-card);
   border-radius: var(--r-card);
-  box-shadow: 0 2px 8px rgba(26, 34, 51, 0.08);
+  border: 1px solid var(--c-border);
+  box-shadow: var(--card-shadow);
   padding: 12px 16px 12px 18px;
   overflow: hidden;
 }
@@ -376,7 +375,8 @@ onMounted(() => {
   gap: 10px;
   background: var(--c-card);
   border-radius: 10px;
-  box-shadow: 0 2px 8px rgba(26, 34, 51, 0.08);
+  border: 1px solid var(--c-border);
+  box-shadow: var(--card-shadow);
   padding: 8px 14px;
   min-height: 46px;
   box-sizing: border-box;

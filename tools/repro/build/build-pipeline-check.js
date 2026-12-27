@@ -57,14 +57,30 @@ function main() {
   const risks = [];
   const packageJson = JSON.parse(read("package.json"));
   const packageLock = JSON.parse(read("package-lock.json") || "{}");
+  const electronGetUndiciVersion =
+    packageLock.packages?.["node_modules/@electron/get/node_modules/undici"]
+      ?.version || packageLock.packages?.["node_modules/undici"]?.version;
   const scripts = packageJson.scripts || {};
   const buildWrapper = read("tools/build-package.js");
+  const rendererBuild = read("tools/build-renderer.js");
   const builderRunner = read("tools/run-electron-builder.js");
   const renameTool = read("tools/rename.js");
   const runtimeUtils = read("tools/utils.js");
+  const printHtml = read("assets/print.html");
+  const printSanitizer = read("assets/print-html-sanitizer.js");
+  const printWindow = read("assets/print-window.js");
   const installersWorkflow = read(".github/workflows/installers.yml");
   const releaseWorkflow = read(".github/workflows/release.yml");
   const ciWorkflow = read(".github/workflows/ci.yml");
+  const viteConfig = read("vite.config.ts");
+  const rendererMain = read("src/renderer/app/windows/render/main.ts");
+  const renderHtml = read("src/renderer/render.html");
+  const rendererMainProcess = read("src/render.js");
+  const rendererPreload = read("src/preload/render.js");
+  const runnerTask = read("src/runner-task.js");
+  const rendererSmoke = read(
+    "tools/repro/runtime/render-window-esm-smoke.js",
+  );
   const autoTagWorkflow = read(".github/workflows/plugin-bump.yml");
   const electronScriptRunner = read("tools/repro/runtime/run-electron-script.js");
   const packageBuildTargets = getPackageBuildTargets(scripts);
@@ -116,6 +132,71 @@ function main() {
 
   record(
     risks,
+    "TAR-OVERRIDE-MISSING",
+    packageJson.overrides &&
+      packageJson.overrides.tar === "7.5.20" &&
+      packageLock.packages &&
+      packageLock.packages["node_modules/tar"] &&
+      packageLock.packages["node_modules/tar"].version === "7.5.20",
+    "tar must be pinned to 7.5.20 at the root override and in package-lock.json so electron-builder, sqlite3, and node-gyp cannot resolve a vulnerable tar 7.5.16 transitive copy.",
+  );
+
+  record(
+    risks,
+    "WS-UNDICI-OVERRIDE-MISSING",
+    packageJson.overrides &&
+      packageJson.overrides.ws === "8.21.1" &&
+      packageJson.overrides["node-gyp"] &&
+      packageJson.overrides["node-gyp"].undici === "6.27.0" &&
+      packageLock.packages &&
+      packageLock.packages["node_modules/ws"] &&
+      packageLock.packages["node_modules/ws"].version === "8.21.1" &&
+      packageLock.packages["node_modules/node-gyp/node_modules/undici"] &&
+      packageLock.packages["node_modules/node-gyp/node_modules/undici"].version ===
+        "6.27.0" &&
+      electronGetUndiciVersion?.startsWith("7."),
+    "ws must be pinned to 8.21.1 so engine.io and socket.io-adapter cannot resolve the vulnerable 8.20.1 line; only node-gyp's 6.x undici branch should be pinned to 6.27.0, while @electron/get keeps its compatible 7.x line.",
+  );
+
+  const buildDependencyOverrides = {
+    "brace-expansion@1.1.15": "1.1.16",
+    "brace-expansion@2.1.1": "2.1.2",
+    "brace-expansion@5.0.6": "5.0.7",
+    "form-data@4.0.5": "4.0.6",
+    "js-yaml@4.2.0": "4.3.0",
+  };
+  record(
+    risks,
+    "BUILD-DEPENDENCY-OVERRIDES-MISSING",
+    Object.entries(buildDependencyOverrides).every(
+      ([dependency, version]) => packageJson.overrides?.[dependency] === version,
+    ) &&
+      packageLock.packages?.["node_modules/brace-expansion"]?.version ===
+        "1.1.16" &&
+      packageLock.packages?.[
+        "node_modules/@electron/universal/node_modules/brace-expansion"
+      ]?.version === "2.1.2" &&
+      packageLock.packages?.[
+        "node_modules/filelist/node_modules/brace-expansion"
+      ]?.version === "2.1.2" &&
+      packageLock.packages?.[
+        "node_modules/app-builder-lib/node_modules/brace-expansion"
+      ]?.version === "5.0.7" &&
+      packageLock.packages?.["node_modules/form-data"]?.version === "4.0.6" &&
+      packageLock.packages?.["node_modules/js-yaml"]?.version === "4.3.0",
+    "Build-only transitive dependencies must stay on the patched brace-expansion, form-data, and js-yaml releases so the complete audit remains clean.",
+  );
+
+  record(
+    risks,
+    "STALE-RENDERER-ON-START",
+    scripts.start?.startsWith("npm run build:renderer && ") &&
+      scripts["build:renderer"] === "node ./tools/build-renderer.js",
+    "npm start must rebuild renderer assets before launching Electron.",
+  );
+
+  record(
+    risks,
     "BUILD-WRAPPER-MISSING",
     exists("tools/build-package.js") &&
       buildWrapper.includes("spawnSync") &&
@@ -152,6 +233,36 @@ function main() {
       installersWorkflow.includes("ubuntu-latest") &&
       sameSet(installerMatrixScripts, packageBuildTargets),
     "GitHub Actions should provide a multi-platform installer artifact workflow with an explicit Windows runner label instead of a Windows-only workflow or floating windows-latest label.",
+  );
+
+  record(
+    risks,
+    "RENDERER-BUILD-WARNING-GUARD-MISSING",
+    exists("tools/repro/build/renderer-build-warning-check.js") &&
+      rendererBuild.includes("process.execPath") &&
+      rendererBuild.includes("viteEntry") &&
+      rendererBuild.includes("shell: false") &&
+      !rendererBuild.includes("shell: isWin") &&
+      rendererBuild.includes("bwip-js-min.js") &&
+      printHtml.includes("./print-html-sanitizer.js") &&
+      printHtml.includes("./print-window.js") &&
+      !printHtml.includes("sanitizeNode(") &&
+      !printHtml.includes("unsafe-inline' 'unsafe-eval") &&
+      printSanitizer.includes("sanitizePrintFragment") &&
+      printWindow.includes("hiprintPrintSanitizer") &&
+      renderHtml.includes("script-src 'self' 'unsafe-eval'") &&
+      viteConfig.includes('"bwip-js/browser"') &&
+      viteConfig.includes("codeSplitting") &&
+      rendererMain.includes("loadRuntimeScript") &&
+      rendererMain.includes("print-html-sanitizer.js") &&
+      rendererMain.includes('ipc.send("renderError"') &&
+      rendererPreload.includes('"renderError"') &&
+      rendererMainProcess.includes(
+        "event.sender !== RENDER_WINDOW.webContents",
+      ) &&
+      runnerTask.includes("failRenderTask") &&
+      rendererSmoke.includes("hasBwipRuntime"),
+    "Renderer builds should invoke Vite without a shell, keep the complete bwip-js encoder table behind a local vendor boundary, split the print engine, and prove the real barcode runtime path.",
   );
 
   record(
@@ -286,6 +397,18 @@ function main() {
     ciWorkflow.includes("installed-upgrade-smoke.ps1") &&
       ciWorkflow.includes("[scriptblock]::Create"),
     "CI syntax checks should parse the installed upgrade smoke PowerShell script.",
+  );
+
+  record(
+    risks,
+    "CI-RENDERER-WARNING-GATE-MISSING",
+    ciWorkflow.includes("npm run typecheck") &&
+      ciWorkflow.includes("npm audit --audit-level=high") &&
+      ciWorkflow.includes("build-pipeline-check.js") &&
+      ciWorkflow.includes("renderer-build-warning-check.js") &&
+      ciWorkflow.includes("runner-task-check.js") &&
+      ciWorkflow.includes("print-html-boundary-check.js"),
+    "CI should audit all dependencies, typecheck the renderer, validate the static security/build contracts, and fail on renderer build warnings.",
   );
 
   console.log(

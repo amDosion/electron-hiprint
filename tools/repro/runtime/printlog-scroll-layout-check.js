@@ -1,4 +1,6 @@
 "use strict";
+// Use node tools/repro/runtime/log-fixture-launch.js; refuse installed data/profile.
+const {s: fixture} = require("./log-fixture-electron")();
 
 // 打印记录窗口布局回归（需真实 Electron）。
 // 守护用户报告的缺陷：旧版用脆弱的 calc(100vh - …) 固定表高，搜索卡换行/尺寸变化时
@@ -25,16 +27,7 @@ const electron = require("electron");
 const { app, BrowserWindow, ipcMain } = electron;
 
 app.getAppPath = () => REPO_ROOT;
-const USER_DATA_DIR = path.join(
-  os.tmpdir(),
-  `electron-hiprint-printlog-layout-${process.pid}`,
-);
-fs.mkdirSync(USER_DATA_DIR, { recursive: true });
-app.setPath("userData", USER_DATA_DIR);
-app.once("will-quit", () => {
-  fs.rmSync(USER_DATA_DIR, { recursive: true, force: true });
-});
-
+// The launcher owns temporary profile and cleanup.
 ipcMain.on("hiprint:store-get", (event, key) => {
   if (key === "mainTitle") event.returnValue = "Electron-hiprint";
   else if (key === "rePrint") event.returnValue = 1;
@@ -60,9 +53,7 @@ ipcMain.on("hiprint:settings-snapshot", (event) => {
     exportDirectory: { enabled: false },
   };
 });
-ipcMain.on("request-logs", (event) => {
-  event.sender.send("print-logs", { rows: mockRows(50), total: 200 });
-});
+ipcMain.handle("print-log:query", () => ({ok:true,currentPage:1,rows:mockRows(50),total:200}));
 
 const {
   registerAssetSchemeAsPrivileged,
@@ -154,13 +145,26 @@ app.whenReady().then(async () => {
       paginationBottom: pr ? Math.round(pr.bottom) : -1,
       paginationVisible: pr ? (pr.bottom <= window.innerHeight + 1 && pr.top >= 0) : false,
       searchFormHeight: Math.round(document.querySelector('.search-form')?.getBoundingClientRect().height || -1),
-      filterFirstTop: Math.round(document.querySelector('.filter-time')?.getBoundingClientRect().top || -1),
+      filterFirstTop: Math.round(document.querySelector('.filter-client')?.getBoundingClientRect().top || -1),
+      filterStatusTop: Math.round(document.querySelector('.filter-status')?.getBoundingClientRect().top || -1),
       buttonTop: Math.round(document.querySelector('.search-btns')?.getBoundingClientRect().top || -1),
       filterButtonsSameRow: (() => {
-        const first = document.querySelector('.filter-time')?.getBoundingClientRect();
-        const buttons = document.querySelector('.search-btns')?.getBoundingClientRect();
-        return !!first && !!buttons && Math.abs(first.top - buttons.top) <= 3;
+        const blocks = ['.filter-client','.filter-status','.search-btns'].map(sel => document.querySelector(sel)?.getBoundingClientRect());
+        if (blocks.some(r => !r)) return false;
+        const mid=blocks.map(x => x.top+x.height/2);
+        return Math.max(...mid)-Math.min(...mid)<=3;
       })(),
+      filterGeometryFits: (() => {
+        const container = document.querySelector('.search-container')?.getBoundingClientRect();
+        const blocks = ['.filter-client','.filter-status','.search-btns'].map(sel => document.querySelector(sel)?.getBoundingClientRect());
+        if (!container || blocks.some(r => !r)) return false;
+        const [client,status,actions]=blocks;
+        return blocks.every(r=>r.width>0&&r.height>0&&r.left>=container.left-1&&r.right<=container.right+1)
+          && client.right<=status.left+1 && status.right<=actions.left+1
+          && document.querySelector('.search-container').scrollHeight<=document.querySelector('.search-container').clientHeight+1
+          && document.querySelector('.search-btns').scrollWidth<=document.querySelector('.search-btns').clientWidth+1;
+      })(),
+      noDateFilter: document.querySelectorAll('.search-form input[type="datetime-local"],.search-form .time-range,.search-form .filter-time').length===0,
       statusCellsFit: Array.from(document.querySelectorAll('.status-pill')).every((pill) => {
         const cell = pill.closest('td');
         return cell && pill.scrollWidth <= cell.clientWidth + 1 && cell.scrollWidth <= cell.clientWidth + 1;
@@ -181,7 +185,9 @@ app.whenReady().then(async () => {
       geom.bodyHorizontalScrollable === false,
     "table-body-scrolls": geom.bodyScrollable === true,
     "pagination-fixed-visible": geom.paginationVisible === true,
-    "filter-actions-stay-on-first-row": geom.filterButtonsSameRow === true,
+    "connection-status-actions-share-single-row": geom.filterButtonsSameRow === true,
+    "retention-makes-date-range-unnecessary": geom.noDateFilter === true,
+    "filter-controls-within-card-and-non-overlapping": geom.filterGeometryFits === true,
     "status-cells-not-clipped": geom.statusCellsFit === true,
     "table-region-has-height": geom.tableWrapH > 0,
     "rows-rendered": geom.rowCount === 50,

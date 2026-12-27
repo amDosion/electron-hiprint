@@ -17,19 +17,9 @@ const dayjs = require("dayjs");
 const sqlite3 = require("sqlite3").verbose();
 
 const rawConsoleLog = console.log.bind(console);
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hiprint-swlog-"));
-Object.defineProperty(app, "isPackaged", { value: true, configurable: true });
-app.setPath("userData", tmpDir);
-
-function cleanupAndExit(result) {
-  try {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  } catch {
-    /* 清理失败忽略 */
-  }
-  app.exit(result.failed ? 1 : 0);
-}
-
+const { s: fixture } = require("./log-fixture-electron")();
+require("./log-fixture-sandbox").loadIsolatedDb(path.resolve(__dirname,"../../../tools/database.js"),electron,fixture);
+function cleanupAndExit(result) { app.exit(result.failed ? 1 : 0); }
 function finish(result) {
   result.failed = Boolean(result.failed);
   rawConsoleLog("STORE_RESULT " + JSON.stringify(result));
@@ -81,7 +71,7 @@ app.whenReady().then(async () => {
     const today = dayjs(now).format("YYYY-MM-DD");
     const dates = await store.listDates();
     const log = await store.readLog(today);
-    const bad = await store.readLog("not-a-date");
+    const badRejected = await store.readLog("not-a-date").then(() => false, () => true);
     const indexRows = await new Promise((resolve) => {
       const db = new sqlite3.Database(store.getDatabasePath());
       db.all(
@@ -125,10 +115,9 @@ app.whenReady().then(async () => {
       result.failed = true;
       result.steps.push({ step: "error-format-missing", got: log.lines });
     }
-    // 非法日期返回空，不抛
-    if (bad.lines.length !== 0) {
-      result.failed = true;
-      result.steps.push({ step: "bad-date-not-empty", got: bad });
+    // 非法输入必须明确失败，不能与确实无记录混淆。
+    if (!badRejected) {
+      result.failed = true; result.steps.push({ step: "bad-date-not-rejected" });
     }
     for (const name of [
       "idx_software_logs_day_id",
@@ -148,9 +137,9 @@ app.whenReady().then(async () => {
     result.clearReturn = cleared;
     result.datesAfter = datesAfter;
     result.lineCountAfter = logAfter.lines.length;
-    if (cleared !== true) {
+    if (cleared?.success !== true || cleared.deleted !== 3) {
       result.failed = true;
-      result.steps.push({ step: "clear-return-not-true", got: cleared });
+      result.steps.push({ step: "clear-receipt-invalid", got: cleared });
     }
     if (datesAfter.length !== 0) {
       result.failed = true;

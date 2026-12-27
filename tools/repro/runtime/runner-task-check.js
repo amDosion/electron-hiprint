@@ -4,6 +4,7 @@ const {
   completeRunnerTask,
   completePrintTask,
   completeRenderTask,
+  failRenderTask,
 } = require("../../../src/runner-task");
 
 function expect(name, ok, details) {
@@ -27,6 +28,46 @@ checks.push(
       completeRunnerTask(doneMap, "task-1") === false &&
       doneCalls === 1,
     { doneCalls, doneMap },
+  ),
+);
+
+const renderFailures = [];
+const failedRenderDoneMap = {
+  "render-failed-1": () => {
+    renderFailures.push({ type: "done" });
+  },
+};
+failRenderTask(
+  {
+    taskId: "render-failed-1",
+    renderType: "png",
+    templateId: "template-1",
+    replyId: "reply-1",
+  },
+  {
+    doneMap: failedRenderDoneMap,
+    socket: {
+      emit(event, payload) {
+        renderFailures.push({ event, payload });
+      },
+    },
+  },
+);
+checks.push(
+  expect(
+    "fail-render-task-emits-error-and-releases-runner",
+    renderFailures.some(
+      (entry) =>
+        entry.event === "render-jpeg-error" &&
+        entry.payload.templateId === "template-1" &&
+        entry.payload.replyId === "reply-1",
+    ) &&
+      renderFailures.some((entry) => entry.type === "done") &&
+      !Object.prototype.hasOwnProperty.call(
+        failedRenderDoneMap,
+        "render-failed-1",
+      ),
+    { renderFailures, failedRenderDoneMap },
   ),
 );
 

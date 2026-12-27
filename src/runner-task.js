@@ -24,8 +24,30 @@ function completeRenderTask(data, { doneMap }) {
   completeRunnerTask(doneMap, data && data.taskId);
 }
 
+const RENDER_FAILURE_EVENTS = new Map([
+  ["png", "render-jpeg-error"],
+  ["pdf", "render-pdf-error"],
+  ["print", "render-print-error"],
+]);
+
+function failRenderTask(data, { doneMap, socket }) {
+  const eventName = RENDER_FAILURE_EVENTS.get(data && data.renderType);
+  try {
+    if (socket && eventName) {
+      socket.emit(eventName, {
+        msg: "打印模板渲染失败",
+        templateId: data.templateId,
+        replyId: data.replyId,
+      });
+    }
+  } finally {
+    completeRunnerTask(doneMap, data && data.taskId);
+  }
+}
+
 module.exports = {
   completeRunnerTask,
   completePrintTask,
   completeRenderTask,
+  failRenderTask,
 };

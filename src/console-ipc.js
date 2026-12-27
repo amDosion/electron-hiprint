@@ -9,10 +9,10 @@ const {
 } = require("electron");
 const path = require("path");
 const fs = require("node:fs");
-const dayjs = require("dayjs");
+const { getAssetUrl } = require("./asset-url");
 const { store, address, emitConnectionStatus, getMachineId } = require("../tools/utils");
 const db = require("../tools/database");
-const { buildSafeLogQuery } = require("./log-query-guard");
+const { makePrintLogStore } = require("./print-log-store");
 const softwareLogStore = require("./software-log-store");
 const helper = require("./helper");
 const { getAppWindow } = require("./app-window");
@@ -165,98 +165,63 @@ async function getPrintersList(event) {
   }
 }
 
-// ---- printLog 业务 ----
-
-/**
- * @description: 获取打印日志
- */
-function fetchPrintLogs(event, payload) {
-  const baseQuery = `SELECT id, timestamp, socketId, clientType, printer, templateId, pageNum, status, rePrintAble, errorMessage FROM print_logs`;
-  const totalQuery = `SELECT COUNT(*) AS total FROM print_logs`;
-
-  let safe;
-  try {
-    safe = buildSafeLogQuery(payload);
-  } catch (error) {
-    dialog.showMessageBox(getAppWindow(), {
-      type: "error",
-      title: "错误",
-      message: "查询条件非法，已拒绝执行",
-      detail: error.message,
-      noLink: true,
-    });
-    return;
-  }
-
-  const params = safe.params;
-  const query = `${baseQuery}${safe.whereClause}${safe.orderBy} LIMIT ${safe.limit} OFFSET ${safe.offset}`;
-  const total = `${totalQuery}${safe.whereClause}`;
-
-  function allAsync(q, p) {
-    return new Promise((resolve, reject) => {
-      db.all(q, p, (err, rows) => {
-        if (err) return reject(err);
-        rows.forEach((row) => {
-          row.timestamp = dayjs(row.timestamp)
-            .add(8, "hour")
-            .format("YYYY-MM-DD HH:mm:ss");
-        });
-        resolve(rows);
-      });
-    });
-  }
-
-  Promise.all([allAsync(query, params), allAsync(total, params)])
-    .then(([rows, totalRows]) => {
-      event.sender.send("print-logs", {
-        rows,
-        total: totalRows[0].total,
-      });
-    })
-    .catch((err) => {
-      dialog.showMessageBox(getAppWindow(), {
-        type: "error",
-        title: "错误",
-        message: "获取打印日志失败！",
-        detail: err.message,
-        noLink: true,
-      });
-    });
+// ---- printLog 业务：仅控制台主 frame 可调用；不向渲染进程返回正文或栈。----
+function assertConsoleMainFrame(event) {
+  const frame = event.senderFrame;
+  const win = getAppWindow();
+  if (!win || win.isDestroyed() || event.sender !== win.webContents || !frame ||
+      frame !== event.sender.mainFrame || frame.url.split(/[?#]/)[0] !== getAssetUrl("console.html"))
+    throw Error("非控制台页面请求");
 }
-
-/**
- * @description: 清空打印日志
- */
-function clearPrintLogs(event) {
-  db.run("DELETE FROM print_logs");
+function printLogError(error) {
+  const codes = {
+    SQLITE_READONLY:"打印记录库为只读，未完成操作。请检查存储权限后重试",
+    SQLITE_BUSY:"打印记录库正在被占用，请稍后重试",
+    SQLITE_LOCKED:"打印记录库正在被占用，请稍后重试",
+    SQLITE_CORRUPT:"打印记录库校验失败，请停止写入并联系维护人员",
+    SQLITE_NOTADB:"无法识别打印记录库，请联系维护人员",
+    SQLITE_CANTOPEN:"无法打开打印记录库，请检查存储目录和权限",
+    SQLITE_IOERR:"读写打印记录库失败，请检查磁盘后重试",
+    SQLITE_FULL:"存储空间已满，请释放空间后重试",
+  };
+  if (error && error.code && String(error.code).startsWith("SQLITE_")) {
+    return (codes[error.code] || "打印记录库操作失败，请检查存储后重试") + "（" + error.code + "）";
+  }
+  return String(error && error.message || "打印记录操作失败");
 }
-
-/**
- * @description: 重打打印（仍发给 PRINT_WINDOW，render 离屏打印窗口不动）
- */
-function rePrint(event, data) {
-  if (!data || !Number.isInteger(data.id)) return;
-
-  db.get("SELECT * FROM print_logs WHERE id = ?", [data.id], (err, row) => {
-    if (err || !row) return;
-
-    let payload;
-    try {
-      payload = JSON.parse(row.data);
-    } catch (parseError) {
-      console.error("rePrint: 解析打印日志 data 失败", parseError);
-      return;
-    }
-
-    if (PRINT_WINDOW && PRINT_WINDOW.webContents) {
-      PRINT_WINDOW.webContents.send("reprint", {
-        ...payload,
-        taskId: undefined,
-        replyId: undefined,
-        clientType: "local",
-        socketId: undefined,
-      });
-    }
+function registerPrintLogIpc() {
+  const logs = makePrintLogStore(db);
+  const prepared = new WeakMap();
+  const register = (name, handler) => {
+    ipcMain.removeHandler(name);
+    ipcMain.handle(name, async (event, payload) => {
+      try {
+        assertConsoleMainFrame(event);
+        return {ok:true, ...await handler(event, payload)};
+      } catch(error) {
+        return {ok:false,error:printLogError(error)};
+      }
+    });
+  };
+  register("print-log:query", (_event, payload) => logs.query(payload));
+  register("print-log:count", async event => {
+    const snapshot = await logs.count();
+    prepared.set(event.senderFrame, snapshot);
+    return snapshot;
+  });
+  register("print-log:clear", (event, snapshot) => {
+    const prior = prepared.get(event.senderFrame);
+    prepared.delete(event.senderFrame);
+    if (!prior || !snapshot || prior.total !== snapshot.total || prior.maxId !== snapshot.maxId)
+      throw Error("清空确认已失效，请重新核对全部打印记录");
+    return logs.clear(prior);
+  });
+  register("print-log:reprint", async (_event, id) => {
+    if (!store.get("rePrint")) throw Error("已关闭重打功能");
+    const row = await logs.findForReprint(id);
+    const result = await require("./reprint-service").queueReplayRow(row);
+    if (!result || !result.ok) throw Error(result && result.message || "无法重打该记录");
+    return {taskId:result.taskId};
   });
 }
 
@@ -402,30 +367,28 @@ function registerConsoleIpc() {
   ipcMain.removeAllListeners("getPrintersList");
   ipcMain.on("getPrintersList", getPrintersList);
 
-  // -- printLog 业务 --
-  ipcMain.removeAllListeners("request-logs");
-  ipcMain.on("request-logs", fetchPrintLogs);
-
-  ipcMain.removeAllListeners("clear-logs");
-  ipcMain.on("clear-logs", clearPrintLogs);
-
-  ipcMain.removeAllListeners("reprint");
-  ipcMain.on("reprint", rePrint);
+  // 禁止旧 fire-and-forget 删除旁路。
+  for (const channel of ["request-logs","clear-logs","reprint"]) ipcMain.removeAllListeners(channel);
+  registerPrintLogIpc();
 
   // -- softwareLog 业务 --
   ipcMain.removeHandler("software-log:list-dates");
-  ipcMain.handle("software-log:list-dates", () => softwareLogStore.listDates());
+  ipcMain.handle("software-log:list-dates", event => { assertConsoleMainFrame(event); return softwareLogStore.listDates(); });
 
   ipcMain.removeHandler("software-log:read");
-  ipcMain.handle("software-log:read", (event, date) =>
-    softwareLogStore.readLog(date),
-  );
+  ipcMain.handle("software-log:read", (event, date, options) => {
+    assertConsoleMainFrame(event);
+    return softwareLogStore.readLog(date, options);
+  });
 
   ipcMain.removeHandler("software-log:clear");
-  ipcMain.handle("software-log:clear", () => softwareLogStore.clearAll());
+  ipcMain.handle("software-log:clear", event => { assertConsoleMainFrame(event); return softwareLogStore.clearAll(); });
 
   ipcMain.removeAllListeners("software-log:open-folder");
-  ipcMain.on("software-log:open-folder", openFolder);
+  ipcMain.on("software-log:open-folder", event => {
+    try { assertConsoleMainFrame(event); } catch { return; }
+    openFolder();
+  });
 
   // -- index 侧（原 main.js）--
   ipcMain.removeAllListeners("notification");

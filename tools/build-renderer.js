@@ -18,7 +18,7 @@ const WINDOWS = ["console", "render"];
 const assetsDir = path.resolve(__dirname, "../assets");
 
 // 构建前清理上一轮的生成产物，避免内容哈希变更后 assets/assets/ 残留陈旧 chunk。
-// 只删生成物：各窗口 HTML + assets/assets/（Vite chunk 目录）；
+// 只删生成物：各窗口 HTML + assets/assets/（Vite chunk 目录）+ assets/vendor/；
 // 保留静态资源：print.html / loading.html / css/ / icons/。
 function cleanGeneratedOutputs() {
   for (const name of WINDOWS) {
@@ -28,23 +28,31 @@ function cleanGeneratedOutputs() {
   const chunkDir = path.join(assetsDir, "assets");
   if (fs.existsSync(chunkDir))
     fs.rmSync(chunkDir, { recursive: true, force: true });
+  const vendorDir = path.join(assetsDir, "vendor");
+  if (fs.existsSync(vendorDir))
+    fs.rmSync(vendorDir, { recursive: true, force: true });
+}
+
+function copyStaticVendorAssets() {
+  const bwipBrowserEntry = require.resolve("bwip-js/browser");
+  const source = path.join(path.dirname(bwipBrowserEntry), "bwip-js-min.js");
+  const vendorDir = path.join(assetsDir, "vendor");
+  fs.mkdirSync(vendorDir, { recursive: true });
+  fs.copyFileSync(source, path.join(vendorDir, "bwip-js-min.js"));
 }
 
 cleanGeneratedOutputs();
+copyStaticVendorAssets();
 
-const isWin = process.platform === "win32";
-const viteBin = path.resolve(
-  __dirname,
-  "../node_modules/.bin/",
-  isWin ? "vite.cmd" : "vite",
-);
+const vitePackage = require.resolve("vite/package.json");
+const viteEntry = path.join(path.dirname(vitePackage), "bin/vite.js");
 
 for (const name of WINDOWS) {
   console.log(`\n[build-renderer] building ${name} ...`);
-  const result = spawnSync(viteBin, ["build"], {
+  const result = spawnSync(process.execPath, [viteEntry, "build"], {
     stdio: "inherit",
     env: { ...process.env, VITE_WINDOW: name },
-    shell: isWin, // Windows 下 .cmd 需经 shell 解析
+    shell: false,
   });
   if (result.status !== 0) {
     console.error(`[build-renderer] FAILED building ${name}`);

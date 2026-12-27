@@ -9,13 +9,18 @@ export interface PrintLogRow {
   pageNum?: number | string
   status?: string
   errorMessage?: string
+  replayCode?: string
+  replayReason?: string
   rePrintAble?: number
   [key: string]: unknown
 }
 
 export interface PrintLogSearchData {
-  startTime: string
-  endTime: string
+  // Optional legacy date bounds. The retained-log screen has no date draft.
+  startTime?: string
+  endTime?: string
+  startFold?: 'early' | 'late'
+  endFold?: 'early' | 'late'
   clientType: string
   status: string
 }
@@ -33,7 +38,41 @@ export interface PrintLogsPayload {
 }
 
 export function formatPrintLogTime(value: unknown): string {
-  return dayjs(value as string | number).format('YYYY/MM/DD HH:mm:ss')
+  let date: Date
+  if (typeof value === 'number') date = new Date(value)
+  else if (typeof value === 'string' && /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(value)) {
+    date = new Date(value.replace(' ', 'T') + 'Z') // SQLite CURRENT_TIMESTAMP is UTC.
+    if (!Number.isFinite(+date) || date.toISOString().slice(0,19).replace('T',' ') !== value) return '时间格式未知'
+  } else if (typeof value === 'string' && /^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(value)) {
+    date = new Date(value)
+  } else return '时间格式未知'
+  return Number.isFinite(+date) ? dayjs(date).format('YYYY/MM/DD HH:mm:ss') : '时间格式未知'
+}
+
+// datetime-local has no offset. Round-trip all components to reject invalid dates and DST gaps.
+// For a repeated wall time, offer both instants, including zones with a 30-minute DST transition.
+function instants(value: string): number[] {
+  const m = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)(?::(\d\d))?$/.exec(value)
+  if (!m) return []
+  const [year,month,day,hour,minute,second] = m.slice(1).map(n=>Number(n ?? 0))
+  if (year < 1000) return []
+  const wall = Date.UTC(year,month-1,day,hour,minute,second)
+  const offsets = new Set([-2,-1,0,1,2].map(k=>new Date(wall+k*86400000).getTimezoneOffset()))
+  return Array.from(offsets).map(o=>wall+o*60000).filter(t=>{
+    const d=new Date(t)
+    return d.getFullYear()===year && d.getMonth()===month-1 && d.getDate()===day &&
+      d.getHours()===hour && d.getMinutes()===minute && d.getSeconds()===second
+  }).sort((a,b)=>a-b)
+}
+
+export function isRepeatedPrintTime(value: string): boolean { return instants(value).length > 1 }
+
+function utcBoundary(value: string, end: boolean, fold?: 'early'|'late'): string {
+  const choices=instants(value)
+  if (!choices.length) throw Error('输入的本地时间不存在或格式无效')
+  const instant=choices[fold==='late' ? choices.length-1 : 0] +
+    (end && value.length===16 ? 59000 : 0)
+  return new Date(instant).toISOString().slice(0,19).replace('T',' ')
 }
 
 export function getPrintLogIndex(currentPage: number, pageSize: number, idx: number): number {
@@ -53,14 +92,12 @@ export function buildPrintLogsRequest(
 } {
   const condition: string[] = []
   const params: unknown[] = []
-  // datetime-local 产出 'YYYY-MM-DDTHH:mm:ss'；统一规整为 'YYYY-MM-DD HH:mm:ss' 与后端列格式对齐。
-  const start = searchData.startTime ? dayjs(searchData.startTime) : null
-  const end = searchData.endTime ? dayjs(searchData.endTime) : null
-  if (start && end && start.isValid() && end.isValid()) {
-    condition.push('timestamp >= ? AND timestamp <= ?')
-    params.push(start.format('YYYY-MM-DD HH:mm:ss'))
-    params.push(end.format('YYYY-MM-DD HH:mm:ss'))
-  }
+  const start = searchData.startTime ? utcBoundary(searchData.startTime,false,searchData.startFold) : null
+  const end = searchData.endTime ? utcBoundary(searchData.endTime,true,searchData.endFold) : null
+  if (start && end && end < start) throw Error('结束时间不能早于开始时间')
+  if (start && end) { condition.push('timestamp >= ? AND timestamp <= ?'); params.push(start,end) }
+  else if (start) { condition.push('timestamp >= ?'); params.push(start) }
+  else if (end) { condition.push('timestamp <= ?'); params.push(end) }
   if (searchData.clientType) {
     condition.push('clientType = ?')
     params.push(searchData.clientType)

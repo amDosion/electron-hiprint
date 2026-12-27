@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, toRaw } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { requireBridge } from '@/shared/bridge'
+import { useConsoleLogLifecycle } from '../useConsoleLogLifecycle'
 import ConfirmDialog from '@/shared/ConfirmDialog.vue'
 import {
   buildPrintLogsRequest,
@@ -11,62 +12,69 @@ import {
   getPrintLogPageCount,
   getPrintLogPageItems,
   getPrintLogSortClass,
-  normalizePrintLogsPayload,
   type PrintLogRow,
   type PrintLogSearchData,
   type PrintLogSort,
 } from './print-log-table-model'
 
-// 打印记录是一个「分页日志表」（每页 ≤200 行），刻意不引入 element-plus：原生 <table> + 手写分页 +
-// 原生 <select> + <input type="datetime-local"> + 内联 SVG 即可覆盖全部交互，避免 el-table /
-// el-date-picker / el-pagination 拖进整套虚拟滚动 / 日历 / 浮层机器（实测 ~494KB JS、37 个组件）。
-// 改原生后包体只剩 Vue+dayjs+应用，托盘打开无需依赖 V8 code cache 才快（见
-// .investigations/2026-06-17-log-window-dom-ready-full-element-plus.md 第 12 节）。
-// IPC 契约（request-logs / clear-logs / reprint 负载结构、sort.order 取值 ascending/descending）保持不变。
-
-// Electron preload 桥接（src/preload/console.js，合并桥）。缺失即在窗口初始化期抛错（说明未经正确 preload 加载）。
 const ipc = requireBridge(window.hiprintPrintLog, 'hiprintPrintLog', 'preload/console.js')
-
-// rePrint 总开关（preload 启动时同步读取，全程不变）
 const rePrintAble = ipc.rePrintAble
-
 const logs = ref<PrintLogRow[]>([])
 const currentPage = ref(1)
 const pageSize = ref(20)
+const renderedSize = ref(20)
 const total = ref(0)
-// sort.order 取值与原 el-table @sort-change 一致：'ascending' / 'descending' / undefined（后端契约不变）
-const sort = ref<PrintLogSort>({ prop: undefined, order: undefined })
-
-const searchData = reactive<PrintLogSearchData>({
-  startTime: '',
-  endTime: '',
-  clientType: '',
-  status: '',
-})
-
-const clearConfirmVisible = ref(false)
+const sort = ref<PrintLogSort>({})
+// The database retention policy owns the rolling 24h window, not a UI date draft.
+type RetainedPrintFilters = Pick<PrintLogSearchData, 'clientType' | 'status'>
+const empty: RetainedPrintFilters = {clientType:'',status:''}
+const searchData = reactive<RetainedPrintFilters>({...empty})
+const applied = ref<RetainedPrintFilters>({...empty})
 const jumpValue = ref('')
+const clearConfirmVisible = ref(false)
+const snapshot = ref<{total:number;maxId:number}|null>(null)
+const clearing=ref(false), counting=ref(false), loading=ref(false)
+const reprinting=ref<number|null>(null)
+const readError=ref(''), actionError=ref(''), notice=ref('')
+let mounted=true
+const lifecycle=useConsoleLogLifecycle(()=>{ if(!clearing.value) void fetchLogs(currentPage.value) })
+onUnmounted(()=>{mounted=false})
+const fmtTime=formatPrintLogTime
+const hasFilter=computed(()=>Boolean(applied.value.clientType || applied.value.status))
+const clearMessage=computed(()=>snapshot.value ? `将永久删除全部 ${snapshot.value.total} 条打印记录。当前筛选不限制删除范围，此操作不可恢复。` : '')
+function indexNo(idx:number):number {return getPrintLogIndex(currentPage.value,renderedSize.value,idx)}
+const why=(err:unknown)=>err instanceof Error ? err.message : String(err || '操作失败')
 
-function fmtTime(value: unknown): string {
-  return formatPrintLogTime(value)
+async function fetchLogs(page=currentPage.value):Promise<void> {
+  if (clearing.value) return
+  const current=lifecycle.begin()
+  loading.value=true
+  readError.value=''
+  try {
+    const size=pageSize.value
+    const result=await ipc.query(buildPrintLogsRequest(applied.value,page,size,sort.value))
+    if(!current())return
+    if(!result.ok)throw Error(result.error)
+    if(!Array.isArray(result.rows) || !Number.isSafeInteger(result.total) || result.total<0 ||
+       !Number.isSafeInteger(result.currentPage) || result.currentPage<1) throw Error('查询结果格式异常')
+    logs.value=result.rows
+    total.value=result.total
+    currentPage.value=result.currentPage
+    renderedSize.value=size
+  } catch(e) {
+    if(current()){readError.value=why(e);pageSize.value=renderedSize.value}
+  } finally {if(current())loading.value=false}
 }
 
-function indexNo(idx: number): number {
-  return getPrintLogIndex(currentPage.value, pageSize.value, idx)
+function applySearch():void {
+  if(clearing.value)return
+  actionError.value='';notice.value=''
+  applied.value={...searchData}
+  void fetchLogs(1)
 }
-
-function fetchLogs(): void {
-  ipc.send(
-    'request-logs',
-    buildPrintLogsRequest(searchData, currentPage.value, pageSize.value, sort.value),
-  )
-}
-
-// 服务端排序：点击表头在 升序→降序→无序 之间循环（与原 el-table sortable="custom" 行为一致）。
-function onSort(prop: string): void {
-  sort.value = getNextPrintLogSort(sort.value, prop)
-  currentPage.value = 1
-  fetchLogs()
+function onSort(prop:string):void {
+  sort.value=getNextPrintLogSort(sort.value,prop)
+  void fetchLogs(1)
 }
 
 function sortClass(prop: string): string {
@@ -80,14 +88,10 @@ const pageItems = computed(() => getPrintLogPageItems(pageCount.value, currentPa
 function goPage(p: number): void {
   const clamped = clampPrintLogPage(p, pageCount.value)
   if (clamped === currentPage.value) return
-  currentPage.value = clamped
-  fetchLogs()
+  void fetchLogs(clamped)
 }
 
-function handleSizeChange(): void {
-  if (currentPage.value > pageCount.value) currentPage.value = pageCount.value
-  fetchLogs()
-}
+function handleSizeChange(): void { void fetchLogs(1) }
 
 function handleJump(): void {
   const n = Number(jumpValue.value)
@@ -95,70 +99,63 @@ function handleJump(): void {
   jumpValue.value = ''
 }
 
-function clearLogs(): void {
-  clearConfirmVisible.value = true
+async function clearLogs():Promise<void> {
+  if(counting.value || clearing.value || clearConfirmVisible.value)return
+  actionError.value='';notice.value='';counting.value=true
+  try {
+    const result=await ipc.count()
+    if(!mounted)return
+    if(!result.ok)throw Error(result.error)
+    if(!Number.isSafeInteger(result.total)||result.total<0||!Number.isSafeInteger(result.maxId)||
+        (result.total>0 && result.maxId<1))throw Error('无法核实全部记录数量')
+    if(!result.total){notice.value='当前没有打印记录可清空';void fetchLogs(1);return}
+    snapshot.value={total:result.total,maxId:result.maxId};clearConfirmVisible.value=true
+  } catch(e){if(mounted)actionError.value=why(e)}
+  finally{if(mounted)counting.value=false}
 }
-
-function confirmClear(): void {
-  ipc.send('clear-logs')
-  logs.value = []
-  total.value = 0
-  clearConfirmVisible.value = false
+function cancelClear():void { if(!clearing.value){clearConfirmVisible.value=false;snapshot.value=null} }
+async function confirmClear():Promise<void> {
+  if(clearing.value || !clearConfirmVisible.value || !snapshot.value)return
+  const expected={...snapshot.value}
+  clearing.value=true;actionError.value='';notice.value='';lifecycle.invalidate();loading.value=false
+  let reload=false
+  try {
+    const result=await ipc.clear(expected)
+    if(!mounted)return
+    if(!result.ok)throw Error(result.error)
+    if(result.affected!==expected.total)throw Error('删除回执数量异常，请刷新核对')
+    logs.value=[];total.value=0;currentPage.value=1;notice.value=`已清空 ${result.affected} 条打印记录`;reload=true
+  } catch(e){if(mounted)actionError.value=why(e)}
+  finally{if(mounted){clearing.value=false;cancelClear();if(reload)void fetchLogs(1)}}
 }
-
-function handleRePrint(row: PrintLogRow): void {
-  // row 来自 :data="logs"（深 ref），是 Vue 响应式 Proxy；直接 send 会触发结构化克隆
-  // 抛 "An object could not be cloned"。toRaw 解包回原始纯对象再发，负载结构与主进程 rePrint 契约不变。
-  ipc.send('reprint', toRaw(row))
+function reprintReason(row:PrintLogRow):string {
+  if(!rePrintAble)return '设置中已关闭重打功能'
+  return row.rePrintAble!==1 ? row.replayReason || '这条记录没有可恢复的打印内容' : ''
 }
-
-onMounted(() => {
-  fetchLogs()
-  ipc.onPrintLogs((_event, payload) => {
-    const data = normalizePrintLogsPayload(payload)
-    logs.value = data.rows
-    total.value = data.total
-  })
-})
+async function handleRePrint(row:PrintLogRow):Promise<void> {
+  const id=row.id
+  if(typeof id!=='number' || !Number.isSafeInteger(id) || reprinting.value!==null || reprintReason(row))return
+  reprinting.value=id;actionError.value='';notice.value=''
+  try{
+    const result=await ipc.reprint(id)
+    if(!mounted)return
+    if(!result.ok)throw Error(result.error)
+    notice.value='重打任务已提交'
+  }catch(e){if(mounted)actionError.value=why(e)}
+  finally{if(mounted)reprinting.value=null}
+}
+onMounted(()=>void fetchLogs(1))
 </script>
 
 <template>
   <div class="cv-print-log">
+    <h1 class="page-title">打印记录 <small class="retention-note" title="滚动保留最近24小时；单条最多256 KiB、最多100,000行，达到容量时先清理最早记录">最多保留 24 小时 · 32 MiB</small></h1>
     <!-- 筛选卡片 -->
-    <div class="search-form">
+    <form class="search-form" @submit.prevent="applySearch">
       <div class="search-container">
-        <div class="filter-item filter-time">
-          <span class="filter-label">时间：</span>
-          <div class="time-range" aria-label="打印时间范围">
-            <label class="time-input-shell">
-              <input
-                class="pl-ctrl pl-dt"
-                :class="{ 'is-empty': !searchData.startTime }"
-                type="datetime-local"
-                step="1"
-                aria-label="开始时间"
-                v-model="searchData.startTime"
-              />
-              <span v-if="!searchData.startTime" class="time-placeholder">开始时间</span>
-            </label>
-            <span class="dt-sep" aria-hidden="true">-</span>
-            <label class="time-input-shell">
-              <input
-                class="pl-ctrl pl-dt"
-                :class="{ 'is-empty': !searchData.endTime }"
-                type="datetime-local"
-                step="1"
-                aria-label="结束时间"
-                v-model="searchData.endTime"
-              />
-              <span v-if="!searchData.endTime" class="time-placeholder">结束时间</span>
-            </label>
-          </div>
-        </div>
-
         <div class="filter-item filter-select filter-client">
           <span class="filter-label">连接类型：</span>
-          <select class="pl-ctrl pl-select" v-model="searchData.clientType">
+          <select aria-label="连接类型" class="pl-ctrl pl-select" v-model="searchData.clientType">
             <option value="">请选择</option>
             <option value="local">本地</option>
             <option value="transit">中转</option>
@@ -167,48 +164,55 @@ onMounted(() => {
 
         <div class="filter-item filter-select filter-status">
           <span class="filter-label">状态：</span>
-          <select class="pl-ctrl pl-select" v-model="searchData.status">
+          <select aria-label="状态" class="pl-ctrl pl-select" v-model="searchData.status">
             <option value="">请选择</option>
             <option value="success">成功</option>
             <option value="failed">失败</option>
+            <option value="unknown">未确认</option>
           </select>
         </div>
 
         <div class="search-btns">
-          <button class="pl-btn pl-btn-primary" type="button" @click="fetchLogs">搜索</button>
-          <button class="pl-btn pl-btn-danger" type="button" @click="clearLogs">清空</button>
+          <button class="pl-btn pl-btn-primary" type="submit" :disabled="clearing">搜索</button>
+          <button class="pl-btn pl-btn-danger" type="button" :aria-disabled="counting || clearing" @click="clearLogs">清空全部记录</button>
         </div>
       </div>
-    </div>
+    </form>
 
+    <div v-if="readError || actionError || notice" class="log-message" :role="readError || actionError ? 'alert' : 'status'">
+      <span v-if="readError">读取失败：{{ readError }}。{{ logs.length ? '下表保留上次成功读取的数据。' : '' }}
+        <button type="button" @click="fetchLogs(currentPage)">重新读取</button></span>
+      <span v-if="actionError">{{ actionError }}</span>
+      <span v-if="notice">{{ notice }}</span>
+    </div>
     <!-- 表格 -->
     <div class="table-wrap">
       <table class="table">
         <colgroup>
           <col style="width: 6%" />
-          <col style="width: 15%" />
-          <col style="width: 9%" />
+          <col style="width: 152px" />
+          <col style="width: 88px" />
           <col style="width: 15%" />
           <col style="width: 11%" />
           <col style="width: 7%" />
-          <col style="width: 9%" />
-          <col style="width: 17%" />
-          <col style="width: 11%" />
+          <col style="width: 78px" />
+          <col />
+          <col style="width: 88px" />
         </colgroup>
         <thead>
           <tr>
             <th>序号</th>
-            <th class="sortable" :class="sortClass('timestamp')" @click="onSort('timestamp')">
-              <span class="th-inner">时间<i class="caret"></i></span>
+            <th class="sortable" :class="sortClass('timestamp')" :aria-sort="sort.prop==='timestamp' ? sort.order : 'none'">
+              <button class="sort-btn th-inner" type="button" @click="onSort('timestamp')">时间<i class="caret" aria-hidden="true"></i></button>
             </th>
-            <th class="sortable" :class="sortClass('clientType')" @click="onSort('clientType')">
-              <span class="th-inner">连接类型<i class="caret"></i></span>
+            <th class="sortable" :class="sortClass('clientType')" :aria-sort="sort.prop==='clientType' ? sort.order : 'none'">
+              <button class="sort-btn th-inner" type="button" @click="onSort('clientType')">连接类型<i class="caret" aria-hidden="true"></i></button>
             </th>
             <th>打印机</th>
             <th>模板 ID</th>
             <th>页数</th>
-            <th class="sortable" :class="sortClass('status')" @click="onSort('status')">
-              <span class="th-inner">状态<i class="caret"></i></span>
+            <th class="sortable" :class="sortClass('status')" :aria-sort="sort.prop==='status' ? sort.order : 'none'">
+              <button class="sort-btn th-inner" type="button" @click="onSort('status')">状态<i class="caret" aria-hidden="true"></i></button>
             </th>
             <th>错误信息</th>
             <th>操作</th>
@@ -228,7 +232,7 @@ onMounted(() => {
             <td class="td-center">{{ row.pageNum }}页</td>
             <td class="cell td-center">
               <span class="status-pill" :class="'status-' + row.status">
-                <span class="pill-dot"></span>{{ row.status === 'success' ? '成功' : '失败' }}
+                <span class="pill-dot"></span>{{ row.status === 'success' ? '成功' : row.status === 'failed' ? '失败' : '未确认' }}
               </span>
             </td>
             <td class="cell td-ellipsis" :title="String(row.errorMessage ?? '')">{{ row.errorMessage }}</td>
@@ -236,15 +240,19 @@ onMounted(() => {
               <button
                 class="reprint-btn"
                 type="button"
-                :disabled="row.rePrintAble === 0 || !rePrintAble"
+                :disabled="!!reprintReason(row) || reprinting!==null || clearing"
+                :title="reprintReason(row) || '重打这条记录'"
                 @click="handleRePrint(row)"
               >
                 重打
               </button>
+              <button v-if="reprintReason(row)" type="button" class="replay-help"
+                :title="reprintReason(row)" :aria-label="'不可重打：'+reprintReason(row)"
+                @click="actionError='';notice='不可重打：'+reprintReason(row)">?</button>
             </td>
           </tr>
           <tr v-if="!logs.length" class="empty-row">
-            <td colspan="9">暂无数据</td>
+            <td colspan="9">{{ loading ? '读取中…' : readError ? '无法显示打印记录' : hasFilter ? '当前筛选无记录' : '暂无打印记录' }}</td>
           </tr>
         </tbody>
       </table>
@@ -299,10 +307,14 @@ onMounted(() => {
 
     <!-- 清空确认（共享浮层，替代 ElMessageBox，不触发阻塞式系统弹窗） -->
     <ConfirmDialog
+      destructive
       :visible="clearConfirmVisible"
-      message="确定要清空日志吗？"
+      :message="clearMessage"
+      title="清空全部打印记录"
+      confirm-text="删除全部"
+      :busy="clearing"
       @confirm="confirmClear"
-      @cancel="clearConfirmVisible = false"
+      @cancel="cancelClear"
     />
   </div>
 </template>
@@ -332,7 +344,7 @@ onMounted(() => {
   --pl-radius-card: var(--r-card);
   --pl-radius-ctrl: var(--r-ctrl);
   --pl-font: var(--font-base);
-  --pl-shadow: 0 1px 3px rgba(26, 34, 51, 0.06), 0 8px 24px rgba(26, 34, 51, 0.05);
+  --pl-shadow: var(--card-shadow);
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -343,13 +355,13 @@ onMounted(() => {
 
 /* ---------------- 原生表单控件统一外观 ---------------- */
 .cv-print-log .pl-ctrl {
-  height: 30px;
+  height: var(--control-height);
   box-sizing: border-box;
   padding: 0 10px;
   border: none;
   border-radius: var(--pl-radius-ctrl);
-  background-color: var(--pl-page);
-  box-shadow: 0 0 0 1px var(--pl-border) inset;
+  background-color: var(--c-card);
+  box-shadow: var(--control-ring);
   color: var(--pl-text);
   font-family: var(--pl-font);
   font-size: 13px;
@@ -380,10 +392,6 @@ onMounted(() => {
   width: 108px;
 }
 
-.cv-print-log .pl-dt {
-  width: 160px;
-}
-
 /* ---------------- 筛选卡片 ---------------- */
 .cv-print-log .search-form {
   flex: 0 0 auto;
@@ -391,37 +399,22 @@ onMounted(() => {
   border: 1px solid var(--pl-border);
   border-radius: var(--pl-radius-card);
   box-shadow: var(--pl-shadow);
-  padding: 10px 16px;
-  margin-bottom: 16px;
+  padding: 12px 16px;
+  margin-bottom: 14px;
 }
 
 .cv-print-log .search-container {
-  display: grid;
-  grid-template-columns: max-content max-content minmax(112px, 1fr);
-  align-items: end;
-  gap: 10px 14px;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 20px;
 }
 
 .cv-print-log .filter-item {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-width: max-content;
-}
-
-.cv-print-log .filter-time {
-  grid-column: 1;
-  grid-row: 1;
-}
-
-.cv-print-log .filter-client {
-  grid-column: 2;
-  grid-row: 1;
-}
-
-.cv-print-log .filter-status {
-  grid-column: 1;
-  grid-row: 2;
+  flex: 0 0 auto;
 }
 
 .cv-print-log .filter-label {
@@ -431,65 +424,18 @@ onMounted(() => {
   white-space: nowrap;
 }
 
-.cv-print-log .time-range {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: max-content;
-}
-
-.cv-print-log .time-input-shell {
-  position: relative;
-  display: inline-block;
-}
-
-.cv-print-log .pl-dt.is-empty {
-  color: transparent;
-  caret-color: var(--pl-text);
-}
-
-.cv-print-log .pl-dt.is-empty::-webkit-datetime-edit,
-.cv-print-log .pl-dt.is-empty::-webkit-datetime-edit-fields-wrapper,
-.cv-print-log .pl-dt.is-empty::-webkit-datetime-edit-text,
-.cv-print-log .pl-dt.is-empty::-webkit-datetime-edit-month-field,
-.cv-print-log .pl-dt.is-empty::-webkit-datetime-edit-day-field,
-.cv-print-log .pl-dt.is-empty::-webkit-datetime-edit-year-field,
-.cv-print-log .pl-dt.is-empty::-webkit-datetime-edit-hour-field,
-.cv-print-log .pl-dt.is-empty::-webkit-datetime-edit-minute-field,
-.cv-print-log .pl-dt.is-empty::-webkit-datetime-edit-second-field {
-  color: transparent;
-}
-
-.cv-print-log .time-placeholder {
-  position: absolute;
-  left: 10px;
-  top: 50%;
-  transform: translateY(-50%);
-  color: var(--pl-text-3);
-  font-size: 13px;
-  line-height: 1;
-  white-space: nowrap;
-  pointer-events: none;
-}
-
-.cv-print-log .dt-sep {
-  color: var(--pl-text-2);
-  font-size: 13px;
-  line-height: 1;
-}
-
 .cv-print-log .search-btns {
-  grid-column: 3;
-  grid-row: 1;
-  justify-self: end;
+  margin-left: auto;
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   gap: 8px;
 }
 
 .cv-print-log .pl-btn {
-  height: 30px;
+  height: var(--control-height);
   padding: 0 13px;
+  white-space: nowrap;
   border-radius: var(--pl-radius-ctrl);
   border: 1px solid var(--pl-border);
   background: var(--pl-card);
@@ -538,6 +484,11 @@ onMounted(() => {
   background: #fbdada;
 }
 
+.cv-print-log .log-message { display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:2px 0 8px;font-size:13px;color:var(--pl-text-2) }
+.cv-print-log .log-message[role=alert] { color:var(--pl-danger) }
+.cv-print-log .log-message button { font:inherit;cursor:pointer }
+.cv-print-log .pl-btn:disabled { opacity:.5;cursor:not-allowed }
+
 /* ---------------- 表格 ---------------- */
 .cv-print-log .table-wrap {
   flex: 1 1 auto;
@@ -581,7 +532,7 @@ onMounted(() => {
   border-bottom: 1px solid var(--pl-border);
 }
 
-.cv-print-log .td-center {
+.cv-print-log .table .td-center {
   text-align: center;
 }
 
@@ -595,6 +546,9 @@ onMounted(() => {
   text-align: center;
 }
 
+.cv-print-log .sort-btn { border:0;background:none;color:inherit;font:inherit;cursor:pointer;padding:3px 0 }
+.cv-print-log .sort-btn:focus-visible,.cv-print-log .replay-help:focus-visible { outline:2px solid var(--pl-brand);outline-offset:-1px }
+.cv-print-log .replay-help {border:1px solid var(--pl-border);border-radius:50%;width:18px;height:18px;padding:0;color:var(--pl-text-2);background:var(--pl-card);cursor:pointer}
 .cv-print-log .th-inner {
   display: inline-flex;
   align-items: center;
@@ -658,7 +612,7 @@ onMounted(() => {
 
 /* ---------------- 重打按钮（操作列） ---------------- */
 .cv-print-log .reprint-btn {
-  padding: 4px 12px;
+  padding: 4px 9px;
   border: none;
   border-radius: 7px;
   background: var(--pl-brand-soft);
@@ -686,7 +640,7 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 0 10px;
+  padding: 0 7px;
   height: 20px;
   border-radius: 10px;
   font-size: 11px;
@@ -703,6 +657,8 @@ onMounted(() => {
   flex: 0 0 auto;
 }
 
+.cv-print-log .status-pill.status-unknown {background:var(--pl-warning-soft);color:var(--pl-warning)}
+.cv-print-log .status-pill.status-unknown .pill-dot {background:var(--pl-warning)}
 .cv-print-log .status-pill.status-success {
   background: var(--pl-success-soft);
   color: var(--pl-success-text);
@@ -737,13 +693,13 @@ onMounted(() => {
 }
 
 .cv-print-log .pl-page-size {
-  height: 30px;
+  height: var(--control-height);
   width: 100px;
 }
 
 .cv-print-log .pager-btn {
   min-width: 30px;
-  height: 30px;
+  height: var(--control-height);
   padding: 0 6px;
   border: 1px solid var(--pl-border);
   border-radius: 6px;
@@ -787,14 +743,14 @@ onMounted(() => {
 
 .cv-print-log .pager-jump input {
   width: 44px;
-  height: 30px;
+  height: var(--control-height);
   box-sizing: border-box;
   padding: 0 4px;
   text-align: center;
   border: none;
   border-radius: 6px;
   background-color: var(--pl-page);
-  box-shadow: 0 0 0 1px var(--pl-border) inset;
+  box-shadow: var(--control-ring);
   color: var(--pl-text);
   font-family: var(--pl-font);
   font-size: 13px;
@@ -810,4 +766,5 @@ onMounted(() => {
   font-size: 13px;
   color: var(--pl-text-3);
 }
+.retention-note { margin-left: 8px; color: var(--c-text-3); font-size: 11px; font-weight: 400; }
 </style>

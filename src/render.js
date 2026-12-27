@@ -10,7 +10,8 @@ const { getAssetUrl } = require("./asset-url");
 const { store, getCurrentPrintStatusByName } = require("../tools/utils");
 const { formatPrinterStatus } = require("./printer-status");
 const { writePrintLog } = require("./print-log-writer");
-const { completeRenderTask } = require("./runner-task");
+const { claimTask, socketFor } = require("./print-task-lease");
+const { printOptions, submitNative } = require("./print-submit");
 const { resolvePrinterReadiness } = require("./printer-readiness-resolver");
 const {
   resolvePrintPageSize,
@@ -73,7 +74,13 @@ let windowWorkArea = {
  * @description: 创建打印窗口
  * @return {BrowserWindow} RENDER_WINDOW 打印窗口
  */
-async function createRenderWindow() {
+function createRenderWindow() {
+  if (
+    global.RENDER_WINDOW &&
+    !global.RENDER_WINDOW.hiprintRetired &&
+    !global.RENDER_WINDOW.isDestroyed()
+  )
+    return global.RENDER_WINDOW;
   const windowOptions = {
     width: 300, // 窗口宽度
     height: 500, // 窗口高度
@@ -91,14 +98,14 @@ async function createRenderWindow() {
   };
 
   // 创建打印窗口
-  RENDER_WINDOW = new BrowserWindow(windowOptions);
+  const win = (RENDER_WINDOW = new BrowserWindow(windowOptions));
 
   // 加载打印渲染进程页面（经 app:// 加载：Vite 单文件内联 ESM 模块需真实 origin，
   // 复用 asset-protocol 的 net.fetch 流式伺服；插件已内联，不再注入外部 runtime.js）
-  RENDER_WINDOW.webContents.loadURL(getAssetUrl("render.html"));
+  win.hiprintReady = win.webContents.loadURL(getAssetUrl("render.html"));
 
-  RENDER_WINDOW.on("ready-to-show", () => {
-    const windowBounds = RENDER_WINDOW.getBounds();
+  win.on("ready-to-show", () => {
+    const windowBounds = win.getBounds();
     const display = screen.getDisplayNearestPoint({
       x: windowBounds.x,
       y: windowBounds.y,
@@ -109,16 +116,18 @@ async function createRenderWindow() {
     // 未打包时打开开发者工具
     if (!app.isPackaged) {
       // !打开开发者模式时，窗口尺寸变化将在右上角显示窗口尺寸，对 capturePage 功能会造成一定的误解
-      RENDER_WINDOW.webContents.openDevTools();
+      win.webContents.openDevTools();
     }
   });
 
   // 绑定窗口事件
   initEvent();
 
-  RENDER_WINDOW.on("closed", removeEvent);
+  win.once("closed", () => {
+    if (global.RENDER_WINDOW === win) removeEvent();
+  });
 
-  return RENDER_WINDOW;
+  return win;
 }
 
 /**
@@ -127,12 +136,10 @@ async function createRenderWindow() {
  * @param {CapturePageData} data 截图数据
  */
 async function capturePage(event, data) {
-  let socket = null;
-  if (data.clientType === "local") {
-    socket = SOCKET_SERVER.sockets.sockets.get(data.socketId);
-  } else {
-    socket = SOCKET_CLIENT;
-  }
+  const lease = claimTask(global.RENDER_RUNNER_DONE, data, event, "png");
+  if (!lease) return;
+  const socket = socketFor(lease.payload);
+  const taskWindow = lease.window;
   // !在 win 上窗口可以超出屏幕尺寸，直接使用 webContents.capturePage api 截图没有问题
   // !在 mac 上窗口不能超出屏幕尺寸，需要一点儿点儿截图最后拼接
   try {
@@ -144,13 +151,13 @@ async function capturePage(event, data) {
     const printHeight = Math.ceil(data.height);
 
     // 窗口内容区域宽度
-    let innerWidth = await RENDER_WINDOW.webContents.executeJavaScript(
+    let innerWidth = await taskWindow.webContents.executeJavaScript(
       "window.innerWidth",
     );
     innerWidth = Math.ceil(innerWidth);
 
     // 窗口内容区域高度
-    let innerHeight = await RENDER_WINDOW.webContents.executeJavaScript(
+    let innerHeight = await taskWindow.webContents.executeJavaScript(
       "window.innerHeight",
     );
     innerHeight = Math.ceil(innerHeight);
@@ -159,12 +166,12 @@ async function capturePage(event, data) {
     const height = Math.min(printHeight, innerHeight);
 
     // 将窗口移至屏幕左上角
-    RENDER_WINDOW.setBounds({
+    taskWindow.setBounds({
       x: 0,
       y: 0,
     });
     // 设置内容区大小
-    RENDER_WINDOW.setContentSize(printWidth, height, false);
+    taskWindow.setContentSize(printWidth, height, false);
 
     const captureOptions = {
       x: 0,
@@ -174,7 +181,7 @@ async function capturePage(event, data) {
     };
 
     // 截取首图
-    const nativeImage = await RENDER_WINDOW.webContents.capturePage(
+    const nativeImage = await taskWindow.webContents.capturePage(
       captureOptions,
     );
     // 有说法 toJPEG 性能比 toPNG 更高
@@ -182,7 +189,7 @@ async function capturePage(event, data) {
 
     // 截取剩余图
     for (let offset = height; offset < data.height; offset += height) {
-      await RENDER_WINDOW.webContents.executeJavaScript(
+      await taskWindow.webContents.executeJavaScript(
         `window.scrollTo(0, ${offset})`,
         false,
       );
@@ -193,7 +200,7 @@ async function capturePage(event, data) {
       // 计算最后一页需要截取的高度（最后一页可能不足一屏，取剩余内容高度）
       captureOptions.height = Math.min(height, data.height - offset);
 
-      const image = await RENDER_WINDOW.webContents.capturePage(captureOptions);
+      const image = await taskWindow.webContents.capturePage(captureOptions);
       // 有说法 toJPEG 性能比 toPNG 更高
       images.push(image.resize({ width: printWidth }).toJPEG(100));
     }
@@ -212,6 +219,7 @@ async function capturePage(event, data) {
       quality: 100,
     });
     // 未打包调试模式下将图片保存到桌面
+    if (!lease.isAlive()) return;
     if (!app.isPackaged) {
       fs.writeFile(
         path.join(
@@ -237,6 +245,7 @@ async function capturePage(event, data) {
         replyId: data.replyId,
       });
   } catch (error) {
+    if (!lease.isAlive()) return;
     console.log(
       `${data.replyId ? "中转服务" : "插件端"} ${socket?.id} 模版 【${
         data.templateId
@@ -249,7 +258,7 @@ async function capturePage(event, data) {
         replyId: data.replyId,
       });
   } finally {
-    completeRenderTask(data, { doneMap: RENDER_RUNNER_DONE });
+    if (lease.isAlive()) lease.complete();
   }
 }
 
@@ -259,67 +268,56 @@ async function capturePage(event, data) {
  * @param {PrintToPDFData} data 打印数据
  */
 async function printToPDF(event, data) {
-  let socket = null;
-  if (data.clientType === "local") {
-    socket = SOCKET_SERVER.sockets.sockets.get(data.socketId);
-  } else {
-    socket = SOCKET_CLIENT;
+  const lease = claimTask(global.RENDER_RUNNER_DONE, data, event, "pdf");
+  if (!lease) return;
+  const socket = socketFor(lease.payload);
+  try {
+    const effectivePageSize = await resolvePrintPageSize(
+      lease.webContents,
+      data,
+    );
+    const printData = withResolvedPageSize(data, effectivePageSize);
+    if (!lease.isAlive()) return;
+    await lease.webContents
+      .printToPDF({
+        landscape: printData.landscape ?? false, // 横向打印
+        displayHeaderFooter: printData.displayHeaderFooter ?? false, // 显示页眉页脚
+        printBackground: printData.printBackground ?? true, // 打印背景色
+        scale: printData.scale ?? 1, // 渲染比例 默认 1
+        pageSize: printData.pageSize,
+        margins: printData.margins, // 边距
+        pageRanges: printData.pageRanges, // 打印页数范围
+        headerTemplate: printData.headerTemplate, // 页头模板 (html)
+        footerTemplate: printData.footerTemplate, // 页脚模板 (html)
+        preferCSSPageSize: printData.preferCSSPageSize ?? false,
+      })
+      .then((buffer) => {
+        if (!lease.isAlive()) return;
+        // 未打包调试模式下将pdf保存到桌面
+        if (!app.isPackaged) {
+          fs.writeFile(
+            path.join(
+              app.getPath("desktop"),
+              `pdf_${dayjs().format("YYYY-MM-DD HH_mm_ss")}.pdf`,
+            ),
+            buffer,
+            () => {},
+          );
+        }
+        // 成功分支与失败分支(295)对齐空值守卫：渲染期间 socket 瞬断时为 undefined，
+        // 直接 emit 会抛 TypeError 并把成功误记为失败；守卫后静默跳过（无对端可收）。
+        socket &&
+          socket.emit("render-pdf-success", {
+            templateId: data.templateId,
+            buffer,
+            replyId: data.replyId,
+          });
+      });
+  } catch (err) {
+    if (lease.isAlive()) lease.fail(err?.message || "PDF 导出失败");
+  } finally {
+    if (lease.isAlive()) lease.complete();
   }
-  const effectivePageSize = await resolvePrintPageSize(
-    RENDER_WINDOW.webContents,
-    data,
-  );
-  const printData = withResolvedPageSize(data, effectivePageSize);
-  RENDER_WINDOW.webContents
-    .printToPDF({
-      landscape: printData.landscape ?? false, // 横向打印
-      displayHeaderFooter: printData.displayHeaderFooter ?? false, // 显示页眉页脚
-      printBackground: printData.printBackground ?? true, // 打印背景色
-      scale: printData.scale ?? 1, // 渲染比例 默认 1
-      pageSize: printData.pageSize,
-      margins: printData.margins, // 边距
-      pageRanges: printData.pageRanges, // 打印页数范围
-      headerTemplate: printData.headerTemplate, // 页头模板 (html)
-      footerTemplate: printData.footerTemplate, // 页脚模板 (html)
-      preferCSSPageSize: printData.preferCSSPageSize ?? false,
-    })
-    .then((buffer) => {
-      // 未打包调试模式下将pdf保存到桌面
-      if (!app.isPackaged) {
-        fs.writeFile(
-          path.join(
-            app.getPath("desktop"),
-            `pdf_${dayjs().format("YYYY-MM-DD HH_mm_ss")}.pdf`,
-          ),
-          buffer,
-          () => {},
-        );
-      }
-      // 成功分支与失败分支(295)对齐空值守卫：渲染期间 socket 瞬断时为 undefined，
-      // 直接 emit 会抛 TypeError 并把成功误记为失败；守卫后静默跳过（无对端可收）。
-      socket &&
-        socket.emit("render-pdf-success", {
-          templateId: data.templateId,
-          buffer,
-          replyId: data.replyId,
-        });
-    })
-    .catch((error) => {
-      console.log(
-        `${data.replyId ? "中转服务" : "插件端"} ${socket?.id} 模版 【${
-          data.templateId
-        }】 获取 pdf 失败`,
-      );
-      socket &&
-        socket.emit("render-pdf-error", {
-          msg: `获取 pdf 失败`,
-          templateId: data.templateId,
-          replyId: data.replyId,
-        });
-    })
-    .finally(() => {
-      completeRenderTask(data, { doneMap: RENDER_RUNNER_DONE });
-    });
 }
 
 /**
@@ -328,123 +326,92 @@ async function printToPDF(event, data) {
  * @param {object} data 打印数据
  *
  * */
-async function printFun(event, data) {
-  let socket = null;
-  if (data.clientType === "local") {
-    socket = SOCKET_SERVER.sockets.sockets.get(data.socketId);
-  } else {
-    socket = SOCKET_CLIENT;
-  }
-  const { readiness, deviceName } = await resolvePrinterReadiness({
-    webContents: RENDER_WINDOW.webContents,
-    data,
-    store,
-    getStatusByName: getCurrentPrintStatusByName,
-  });
-
-  const logPrintResult = (status, errorMessage = "") => {
-    writePrintLog({
-      socketId: socket?.id,
-      clientType: data.clientType,
-      printer: deviceName,
-      templateId: data.templateId,
-      data,
-      pageNum: data.pageNum,
-      status,
-      rePrintAble: data.rePrintAble,
-      errorMessage,
-    });
+async function printFun(event, reply) {
+  const lease = claimTask(global.RENDER_RUNNER_DONE, reply, event, "print");
+  if (!lease) return;
+  lease.setMeasuredPages(reply.pageNum);
+  const data = {
+    ...lease.payload,
+    templateId: lease.payload.templateId || reply.templateId,
   };
-
-  if (!readiness.ready) {
-    const statusText = formatPrinterStatus(readiness);
-    console.log(
-      `${data.replyId ? "中转服务" : "插件端"} ${socket?.id} 模板 【${
-        data.templateId
-      }】 打印失败，打印机异常，打印机：${deviceName}，打印机状态：${statusText}`,
-    );
-    logPrintResult("failed", `打印机异常：${statusText}`);
-    socket &&
-      socket.emit("render-print-error", {
-        msg: deviceName + "打印机异常",
-        templateId: data.templateId,
-        replyId: data.replyId,
-      });
-    completeRenderTask(data, { doneMap: RENDER_RUNNER_DONE });
-    return;
-  }
-
-  const effectivePageSize = await resolvePrintPageSize(
-    RENDER_WINDOW.webContents,
-    data,
-  );
-  const printData = withResolvedPageSize(data, effectivePageSize);
-
-  // 打印 详见https://www.electronjs.org/zh/docs/latest/api/web-contents
-  RENDER_WINDOW.webContents.print(
-    {
-      silent: printData.silent ?? true, // 静默打印
-      printBackground: printData.printBackground ?? true, // 是否打印背景
-      deviceName: deviceName, // 打印机名称
-      color: printData.color ?? true, // 是否打印颜色
-      margins: printData.margins ?? {
-        marginType: "none",
-      }, // 边距
-      landscape: printData.landscape ?? false, // 是否横向打印
-      scaleFactor: printData.scaleFactor ?? 100, // 打印缩放比例
-      pagesPerSheet: printData.pagesPerSheet ?? 1, // 每张纸的页数
-      collate: printData.collate ?? true, // 是否排序
-      copies: printData.copies ?? 1, // 打印份数
-      pageRanges: printData.pageRanges ?? {}, // 打印页数
-      duplexMode: printData.duplexMode, // 打印模式 simplex,shortEdge,longEdge
-      dpi: printData.dpi ?? 300, // 打印机DPI
-      header: printData.header, // 打印头
-      footer: printData.footer, // 打印尾
-      pageSize: printData.pageSize, // 打印纸张
-    },
-    (success, failureReason) => {
-      if (socket) {
-        if (success) {
-          console.log(
-            `${data.replyId ? "中转服务" : "插件端"} ${socket?.id} 模板 【${
-              data.templateId
-            }】 打印成功，打印类型 JSON，打印机：${deviceName}，页数：${
-              data.pageNum
-            }`,
-          );
-          const result = {
-            msg: "打印成功",
+  if (!data.template && !data.html) data.html = reply.html;
+  const socket = socketFor(data);
+  let printer = data.printer,
+    status = "success",
+    errorMessage = "";
+  try {
+    if (data.template && !data.pageNum) throw Error("模板没有生成可打印纸张");
+    if (!data.template && !(typeof data.html === "string" && data.html.trim()))
+      throw Error("没有可打印内容");
+    const result = await resolvePrinterReadiness({
+      webContents: lease.webContents,
+      data,
+      store,
+      getStatusByName: getCurrentPrintStatusByName,
+    });
+    if (!lease.isAlive()) return;
+    printer = result.deviceName;
+    if (!result.readiness.ready)
+      throw Error("打印机异常：" + formatPrinterStatus(result.readiness));
+    const pageSize = await resolvePrintPageSize(lease.webContents, data);
+    if (!lease.isAlive()) return;
+    await submitNative(lease, printOptions(data, printer, pageSize));
+  } catch (error) {
+    status = "failed";
+    errorMessage = String(error?.message || error);
+  } finally {
+    if (lease.isAlive()) {
+      try {
+        writePrintLog({
+          socketId: data.socketId,
+          clientType: data.clientType,
+          printer,
+          templateId: data.templateId,
+          data,
+          pageNum: data.pageNum,
+          status,
+          rePrintAble: data.rePrintAble,
+          errorMessage,
+          omitPdfBlob: true,
+        });
+        socket?.emit(
+          status === "success" ? "render-print-success" : "render-print-error",
+          {
+            msg: errorMessage || "打印成功",
             templateId: data.templateId,
             replyId: data.replyId,
-          };
-          logPrintResult("success");
-          socket.emit("render-print-success", result);
-        } else {
-          console.log(
-            `${data.replyId ? "中转服务" : "插件端"} ${socket?.id} 模板 【${
-              data.templateId
-            }】 打印失败，打印类型 JSON，打印机：${deviceName}，原因：${failureReason}`,
-          );
-          logPrintResult("failed", failureReason);
-          socket.emit("render-print-error", {
-            msg: failureReason,
-            templateId: data.templateId,
-            replyId: data.replyId,
-          });
-        }
+          },
+        );
+      } finally {
+        lease.complete();
       }
-      completeRenderTask(data, { doneMap: RENDER_RUNNER_DONE });
-    },
-  );
+    }
+  }
 }
 
 /**
  * @description: 初始化事件
  */
+let renderBound = false;
 function initEvent() {
+  if (renderBound) return;
+  renderBound = true;
   ipcMain.on("capturePage", capturePage);
   ipcMain.on("printToPDF", printToPDF);
   ipcMain.on("print", printFun);
+  ipcMain.on("renderError", renderError);
+}
+
+function renderError(event, data = {}) {
+  if (!RENDER_WINDOW || event.sender !== RENDER_WINDOW.webContents) return;
+
+  const lease = claimTask(
+    global.RENDER_RUNNER_DONE,
+    data,
+    event,
+    data.renderType,
+  );
+  if (lease) lease.fail(data.errorMessage || "模板渲染失败");
 }
 
 /**
@@ -452,13 +419,16 @@ function initEvent() {
  * @return {void}
  */
 function removeEvent() {
+  renderBound = false;
   ipcMain.removeListener("capturePage", capturePage);
   ipcMain.removeListener("printToPDF", printToPDF);
   ipcMain.removeListener("print", printFun);
+  ipcMain.removeListener("renderError", renderError);
   RENDER_WINDOW = null;
 }
 
 module.exports = async () => {
   // 创建渲染窗口
-  await createRenderWindow();
+  await createRenderWindow().hiprintReady;
 };
+module.exports.openWindow = createRenderWindow;

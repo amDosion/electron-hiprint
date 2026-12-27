@@ -15,7 +15,12 @@
   --c-danger: #dc2626;
   --c-text: #1a2233;
   --c-text-2: #5b6472;
-  --c-text-3: #9aa3b2;
+  --c-text-3: #697587;
+  --control-height: 34px;
+  --control-edge: #b7c2d2;
+  --control-ring: 0 0 0 1px var(--control-edge) inset;
+  --focus-ring: 0 0 0 1px var(--c-brand) inset, 0 0 0 3px rgba(51,88,224,.12);
+  --card-shadow: 0 2px 6px rgba(26,34,51,.05);
   --c-border: #e6e9f0;
   --c-page: #f4f6fa;
   --c-card: #ffffff;
@@ -41,20 +46,25 @@
   --sl-debug-text: #5b6472;
   --sl-text: #1a2233;
   --sl-text-2: #5b6472;
-  --sl-text-3: #9aa3b2;
+  --sl-text-3: var(--c-text-3);
   --sl-border: #e6e9f0;
   --sl-page: #f4f6fa;
   --sl-card: #ffffff;
   --sl-console: #fbfcfe;
   --sl-radius-card: 12px;
-  --sl-radius-ctrl: 7px;
+  --sl-radius-ctrl: var(--r-ctrl);
   --sl-highlight: #fff2a8;
   --sl-font: 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', system-ui, sans-serif;
   --sl-mono: 'Cascadia Mono', 'Consolas', monospace;
-  --sl-shadow: 0 1px 3px rgba(26, 34, 51, 0.06), 0 8px 24px rgba(26, 34, 51, 0.05);
+  --sl-shadow: var(--card-shadow);
 }
 
 /* tokens.css 末尾基底 —— 全局唯一，视图不得再定义 html/body/#app */
 html, body { margin: 0; padding: 0; height: 100%; }
 body { background: var(--c-page); color: var(--c-text); font-family: var(--font-base); -webkit-font-smoothing: antialiased; user-select: none; }
 #app { height: 100vh; }
+.shell-main > div { box-sizing: border-box; padding: 18px 20px; min-height: 0; }
+.page-title { font: 700 19px/26px var(--font-base); margin: 0 0 14px; }
+.panel { background: var(--c-card); border: 1px solid var(--c-border); border-radius: var(--r-card); box-shadow: var(--card-shadow); }
+.shell :is(button, [tabindex]):focus-visible { outline: 2px solid var(--c-brand); outline-offset: 2px; }
+.shell * { scrollbar-width: thin; scrollbar-color: #bcc6d6 transparent; }

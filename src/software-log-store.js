@@ -10,9 +10,7 @@
 
 const db = require("../tools/database");
 const dayjs = require("dayjs");
-
-// 单日读取上限，避免一次性读入超大日志。
-const MAX_LINES = 2000;
+const { boundedText, POLICY } = require("../tools/log-retention");
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -25,12 +23,15 @@ const KNOWN_LEVELS = new Set([
   "silly",
 ]);
 
-const schemaReady =
-  typeof db.whenReady === "function" ? db.whenReady() : Promise.resolve();
+const schemaReady = () => db.whenSoftwareReady();
 let reportedWriteError = false;
 
 function reportWriteError(error) {
-  if (!error || reportedWriteError) return;
+  if (!error) {
+    reportedWriteError = false;
+    return;
+  }
+  if (reportedWriteError) return;
   reportedWriteError = true;
   try {
     process.stderr.write(
@@ -69,24 +70,32 @@ function appendFromTransport(message) {
     const parts = Array.isArray(message && message.data)
       ? message.data
       : [message && message.data];
-    const text = parts.map(formatPart).join(" ");
+    const text = boundedText(
+      parts.map(formatPart).join(" "),
+      POLICY.software.single - 512,
+    );
     const rawLevel = String((message && message.level) || "info").toLowerCase();
     const level = KNOWN_LEVELS.has(rawLevel) ? rawLevel : "info";
-    const when =
-      message && message.date instanceof Date ? message.date : new Date();
+    const supplied =
+      message?.date instanceof Date ? message.date.getTime() : Date.now();
+    const epoch = Number.isFinite(supplied)
+      ? Math.min(supplied, Date.now())
+      : Date.now();
+    const when = new Date(epoch);
     const day = dayjs(when).format("YYYY-MM-DD");
     const ts = dayjs(when).format("YYYY-MM-DD HH:mm:ss.SSS");
 
-    schemaReady.then(
-      () => {
-        db.run(
-          "INSERT INTO software_logs (day, ts, level, msg) VALUES (?, ?, ?, ?)",
-          [day, ts, level, text],
-          reportWriteError,
+    schemaReady()
+      .then(() => {
+        db.serialize(() =>
+          db.run(
+            "INSERT INTO software_logs (day, ts, level, msg, retention_ms) VALUES (?, ?, ?, ?, ?)",
+            [day, ts, level, text, epoch],
+            reportWriteError,
+          ),
         );
-      },
-      reportWriteError,
-    );
+      })
+      .catch(reportWriteError);
   } catch (error) {
     reportWriteError(error);
   }
@@ -99,66 +108,146 @@ function getDatabasePath() {
   return db.getDatabasePath();
 }
 
-/**
- * 列出有日志的日期（降序），对齐原文本实现的「按天选择」UI。
- * @return {Promise<string[]>}
- */
-function listDates() {
-  return new Promise((resolve) => {
-    db.all(
-      "SELECT DISTINCT day FROM software_logs WHERE day IS NOT NULL ORDER BY day DESC",
-      [],
-      (err, rows) => {
-        if (err || !Array.isArray(rows)) return resolve([]);
-        resolve(rows.map((r) => r.day).filter(Boolean));
-      },
-    );
-  });
-}
-
-/**
- * 读取某一天的日志（取末尾 MAX_LINES 行，与原文本实现语义一致）。
- * @param {string} date 形如 YYYY-MM-DD
- * @return {Promise<{lines: Array<{ts: string, level: string, msg: string}>, file: string|null, truncated: boolean}>}
- */
-function readLog(date) {
-  const empty = { lines: [], file: null, truncated: false };
-  return new Promise((resolve) => {
-    if (typeof date !== "string" || !DATE_RE.test(date)) {
-      return resolve(empty);
-    }
-    // 多取 1 行用于判断是否被截断；按 id 降序取末尾，再反转为时间升序展示。
-    db.all(
-      "SELECT ts, level, msg FROM software_logs WHERE day = ? ORDER BY id DESC LIMIT ?",
-      [date, MAX_LINES + 1],
-      (err, rows) => {
-        if (err || !Array.isArray(rows)) return resolve(empty);
-        const truncated = rows.length > MAX_LINES;
-        const slice = truncated ? rows.slice(0, MAX_LINES) : rows;
-        const lines = slice.reverse().map((r) => ({
-          ts: r.ts || "",
-          level: KNOWN_LEVELS.has(String(r.level)) ? r.level : "info",
-          msg: r.msg != null ? r.msg : "",
-        }));
-        resolve({ lines, file: date, truncated });
-      },
-    );
-  });
-}
-
-/**
- * 清空全部软件日志（DELETE FROM software_logs）。
- * 固定语句、无用户输入，与「打印记录·清空」一致；失败时静默并以 false 反馈。
- * @return {Promise<boolean>} 是否成功
- */
-function clearAll() {
-  return new Promise((resolve) => {
-    db.run("DELETE FROM software_logs", [], (err) => {
-      resolve(!err);
+function query(sql, parameters) {
+  return new Promise((resolve, reject) => {
+    db.all(sql, parameters, (err, rows) => {
+      if (err) return reject(err);
+      if (!Array.isArray(rows))
+        return reject(new Error("Invalid SQLite result"));
+      resolve(rows);
     });
   });
 }
-
+async function listDates() {
+  await schemaReady();
+  const rows = await query(
+    "SELECT DISTINCT day FROM software_logs WHERE day IS NOT NULL ORDER BY day DESC",
+    [],
+  );
+  return rows.map((r) => r.day);
+}
+const MAX_PAGE_SIZE = 500;
+function optionsFor(date, options) {
+  if (
+    typeof date !== "string" ||
+    !DATE_RE.test(date) ||
+    !dayjs(date).isValid() ||
+    dayjs(date).format("YYYY-MM-DD") !== date
+  ) {
+    throw new TypeError("无效的日志日期");
+  }
+  if (options === undefined) options = {};
+  if (!options || typeof options !== "object" || Array.isArray(options))
+    throw new TypeError("无效查询");
+  const {
+    page = 1,
+    pageSize = 100,
+    snapshotId,
+    level = "",
+    keyword = "",
+  } = options;
+  if (
+    !Number.isSafeInteger(page) ||
+    page < 1 ||
+    page > 0x7fffffff ||
+    !Number.isSafeInteger(pageSize) ||
+    pageSize < 1 ||
+    pageSize > MAX_PAGE_SIZE ||
+    (snapshotId !== undefined &&
+      (!Number.isSafeInteger(snapshotId) || snapshotId < 0)) ||
+    typeof keyword !== "string" ||
+    keyword.length > 1024 ||
+    !["", "error", "warn", "info", "debug", "silly", "verbose"].includes(level)
+  ) {
+    throw new TypeError("无效的软件日志查询条件");
+  }
+  return { page, pageSize, snapshotId, level, keyword };
+}
+// A single read statement supplies one SQLite snapshot for counts, page and rows.
+// New messages may arrive while paging: the client retains the day's high-water id.
+// Page 1 is the newest batch; each individual batch remains chronological for reading.
+async function readLog(date, options) {
+  const { page, pageSize, snapshotId, level, keyword } = optionsFor(
+    date,
+    options,
+  );
+  await schemaReady();
+  const bind = { $day: date, $requestedPage: page, $take: pageSize };
+  const where = ["day=$day", "id<=(SELECT high FROM anchor)"];
+  if (level) {
+    bind.$level = level;
+    if (level === "info" || level === "debug") {
+      bind.$alias = level === "info" ? "verbose" : "silly";
+      where.push("level IN ($level,$alias)");
+    } else where.push("level=$level");
+  }
+  // SQLite lower() folds ASCII only. instr treats %, _, backslash and all regex tokens literally.
+  if (keyword) {
+    bind.$keyword = keyword;
+    where.push("instr(lower(msg),lower($keyword))>0");
+  }
+  const condition = where.join(" AND ");
+  const anchor =
+    snapshotId === undefined
+      ? "SELECT coalesce(max(id),0) AS high FROM software_logs WHERE day=$day"
+      : "SELECT $anchor AS high";
+  if (snapshotId !== undefined) bind.$anchor = snapshotId;
+  const matched =
+    keyword || level
+      ? "(SELECT count(*) FROM software_logs WHERE " + condition + ")"
+      : "total";
+  const sql =
+    "WITH anchor AS (" +
+    anchor +
+    ")," +
+    "daily AS MATERIALIZED (SELECT count(*) AS total FROM software_logs WHERE day=$day AND id<=(SELECT high FROM anchor))," +
+    "counts AS MATERIALIZED (SELECT total," +
+    matched +
+    " AS matched FROM daily)," +
+    "meta AS MATERIALIZED (SELECT total,matched,min($requestedPage,max(1,(matched+$take-1)/$take)) AS page,(SELECT high FROM anchor) AS high FROM counts)," +
+    "batch AS MATERIALIZED (SELECT id,ts,level,msg FROM software_logs WHERE " +
+    condition +
+    " ORDER BY id DESC LIMIT $take OFFSET (SELECT (page-1)*$take FROM meta)) " +
+    "SELECT meta.*,batch.id,batch.ts,batch.level,batch.msg FROM meta LEFT JOIN batch ON 1 ORDER BY batch.id ASC";
+  const rows = await query(sql, bind);
+  const meta = rows[0];
+  if (
+    !meta ||
+    !Number.isSafeInteger(meta.total) ||
+    !Number.isSafeInteger(meta.matched)
+  )
+    throw new Error("日志计数返回异常");
+  const lines = rows
+    .filter((r) => r.id !== null)
+    .map((r) => ({
+      id: r.id,
+      ts: r.ts ?? "",
+      level: r.level ?? "",
+      msg: r.msg ?? "",
+    }));
+  return {
+    lines,
+    file: date,
+    total: meta.total,
+    matched: meta.matched,
+    page: meta.page,
+    pageSize,
+    snapshotId: meta.high,
+    truncated: meta.matched > lines.length,
+  };
+}
+async function clearAll() {
+  await schemaReady();
+  return new Promise((resolve, reject) => {
+    // Use sqlite3's Statement receiver; only this callback certifies the committed delete.
+    db.run("DELETE FROM software_logs", [], function(err) {
+      if (err) return reject(err);
+      if (!Number.isSafeInteger(this.changes) || this.changes < 0)
+        return reject(new Error("日志删除回执异常"));
+      resolve({ success: true, deleted: this.changes });
+    });
+  });
+}
 module.exports = {
   appendFromTransport,
   listDates,

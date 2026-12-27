@@ -4,12 +4,14 @@
     <meta charset="UTF-8" />
     <!--
       render 窗口经 app:// 加载（与 index/set/printLog/softwareLog 一致），插件经 Vite
-      打包内联消费 @amdosion/vue3-print(ESM)，不再注入外部 runtime.js。
+      打包内联消费 @amdosion/vue3-print(ESM)，不再注入外部插件 runtime.js。
+      完整 bwip-js 编码器集合由构建脚本复制为本地同源 vendor 资源并按需连接，
+      避免其不可树摇的 toSVG 分发表塞入 Vite 主块。
       hiprint 模板表达式依赖 new Function → 保留 'unsafe-eval'；模板图片可为远程/内联。
     -->
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; font-src 'self' data:; connect-src 'self'; media-src 'self' data: blob: http: https:"
+      content="default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; font-src 'self' data:; connect-src 'self'; media-src 'self' data: blob: http: https:; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"
     />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <style>

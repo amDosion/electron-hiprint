@@ -46,6 +46,7 @@ const files = {
   softwareLogVue: read(
     "src/renderer/app/windows/console/views/SoftwareLogView.vue",
   ),
+  softwareLogModel: read("src/renderer/app/windows/console/views/software-log-view-model.ts"),
   settingsVue: read("src/renderer/app/windows/console/views/SettingsView.vue"),
   softwareLogSmoke: read(
     "tools/repro/runtime/softwarelog-window-render-smoke.js",
@@ -107,9 +108,7 @@ expect(
 );
 expect(
   "database-exposes-schema-ready",
-  /const\s+schemaReady\s*=\s*new\s+Promise/.test(files.database) &&
-    /whenReady\s*=\s*\(\)\s*=>\s*schemaReady/.test(files.database) &&
-    /finishSchemaReady/.test(files.database),
+  ["db.whenConnected =","db.whenPrintReady =","db.whenSoftwareReady =","db.whenReady = db.whenPrintReady"].every(x => files.database.includes(x)),
 );
 expect(
   "database-indexes-software-tail-read",
@@ -136,8 +135,8 @@ expect(
 expect(
   "software-log-store-waits-for-schema-ready-before-insert",
   /const\s+schemaReady\s*=/.test(files.softwareLogStore) &&
-    /db\.whenReady/.test(files.softwareLogStore) &&
-    /schemaReady\.then\([\s\S]*INSERT INTO software_logs/.test(
+    /db\.whenSoftwareReady/.test(files.softwareLogStore) &&
+    /schemaReady\(\)\s*\.then\([\s\S]*INSERT INTO software_logs/.test(
       files.softwareLogStore,
     ),
 );
@@ -178,7 +177,9 @@ expectAbsent("settings-schema-no-log-path", "utils", ["logPath:"]);
 
 expect(
   "software-log-ui-shows-sqlite-source",
-  files.softwareLogVue.includes("sqlite/software_logs"),
+  files.softwareLogModel.includes("sqlite/software_logs") &&
+    files.softwareLogVue.includes("formatSoftwareLogFooterSource(sourceDay.value)") &&
+    files.softwareLogVue.includes("{{ footerSource }}"),
 );
 expectAbsent("software-log-ui-no-file-log-wording", "softwareLogVue", [
   "…/logs/",

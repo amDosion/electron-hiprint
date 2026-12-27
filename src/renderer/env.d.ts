@@ -40,7 +40,7 @@ interface HiprintIndexBridge {
       | 'printTask'
       | 'clientConnection',
     callback: IpcListener
-  ): void
+  ): () => void
   writeText(text: string): void
 }
 
@@ -50,39 +50,57 @@ interface HiprintSetBridge {
   on(
     channel: 'getPrintersList' | 'openDialog' | 'testTransitResult',
     callback: IpcListener,
-  ): void
+  ): () => void
   once(
     channel: 'getPrintersList' | 'openDialog' | 'testTransitResult',
     callback: IpcListener,
-  ): void
-  removeAllListeners(
-    channel: 'getPrintersList' | 'openDialog' | 'testTransitResult',
-  ): void
+  ): () => void
 }
+
+type HiprintPrintLogOutcome<T> = ({ ok: true } & T) | { ok: false; error: string }
+type HiprintPrintQuery = ReturnType<typeof import('./app/windows/console/views/print-log-table-model').buildPrintLogsRequest>
+type HiprintPrintRow = import('./app/windows/console/views/print-log-table-model').PrintLogRow
+interface HiprintPrintClearScope { total: number; maxId: number }
 
 interface HiprintPrintLogBridge {
   readonly rePrintAble: unknown
-  send(channel: 'request-logs' | 'clear-logs' | 'reprint', data?: unknown): void
-  onPrintLogs(callback: IpcListener): void
+  query(request: HiprintPrintQuery): Promise<HiprintPrintLogOutcome<{ rows: HiprintPrintRow[]; total: number; currentPage: number }>>
+  count(): Promise<HiprintPrintLogOutcome<HiprintPrintClearScope>>
+  clear(scope: HiprintPrintClearScope): Promise<HiprintPrintLogOutcome<{ affected: number }>>
+  reprint(id: number): Promise<HiprintPrintLogOutcome<{ taskId?: string }>>
 }
 
 interface HiprintSoftwareLogLine {
+  id: number
   ts: string
-  level: 'info' | 'warn' | 'error' | 'debug' | string
+  level: string
   msg: string
+}
+
+interface HiprintSoftwareLogOptions {
+  page?: number
+  pageSize?: number
+  level?: string
+  keyword?: string
+  snapshotId?: number
 }
 
 interface HiprintSoftwareLogPayload {
   lines: HiprintSoftwareLogLine[]
   file: string
   truncated: boolean
+  total: number
+  matched: number
+  page: number
+  pageSize: number
+  snapshotId: number
 }
 
 interface HiprintSoftwareLogBridge {
   listDates(): Promise<string[]>
-  read(date: string): Promise<HiprintSoftwareLogPayload>
+  read(date: string, options?: HiprintSoftwareLogOptions): Promise<HiprintSoftwareLogPayload>
   openFolder(): void
-  clear(): Promise<boolean>
+  clear(): Promise<{ success: true; deleted: number }>
 }
 
 // render 窗口主进程任务数据（png/pdf/print）。字段动态，保留索引签名以支持 {...data} 透传。
@@ -97,13 +115,18 @@ interface RenderTaskData {
 interface HiprintRenderBridge {
   on(channel: 'png' | 'pdf' | 'print', callback: (data: RenderTaskData) => void): void
   send(
-    channel: 'capturePage' | 'printToPDF' | 'print' | 'showMessageBox',
+    channel: 'capturePage' | 'printToPDF' | 'print' | 'showMessageBox' | 'renderError',
     data?: unknown,
   ): void
 }
 
+interface HiprintPrintSanitizer {
+  BLOCKED_ELEMENTS: readonly string[]
+  sanitizePrintFragment(root: DocumentFragment): void
+}
+
 interface HiprintConsoleBridge {
-  onNavigate(callback: (route: string) => void): void
+  onNavigate(callback: (route: string, reopened: boolean) => void): () => void
 }
 
 interface Window {
@@ -112,5 +135,10 @@ interface Window {
   hiprintPrintLog?: HiprintPrintLogBridge
   hiprintSoftwareLog?: HiprintSoftwareLogBridge
   hiprintRender?: HiprintRenderBridge
+  hiprintPrintSanitizer?: HiprintPrintSanitizer
   hiprintConsole?: HiprintConsoleBridge
+}
+
+interface GlobalThis {
+  hiprintPrintSanitizer?: HiprintPrintSanitizer
 }

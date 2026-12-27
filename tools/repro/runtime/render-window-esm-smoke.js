@@ -1,14 +1,17 @@
 "use strict";
+require("./log-fixture-electron")(); // Isolated Electron test profile only.
 
 // render 打印渲染窗口 ESM 化冒烟（需真实 Electron）。
 // 经 app:// 加载已构建的 assets/render.html（hiprint 已由 Vite 内联消费 @amdosion/vue3-print(ESM)，
-// 不再注入外部 {version}_vue3-print.runtime.js），附真实 src/preload/render.js。
+// 不再注入外部 {version}_vue3-print.runtime.js；完整 bwip-js 从本地同源 vendor 加载），
+// 附真实 src/preload/render.js。
 // 充当主进程：下发 "png"（含文本 + 条形码 + 二维码模板），断言：
 //   1. 窗口经 app:// 加载成功（无 ERR_FAILED），origin 为 app://bundle；
 //   2. hiprint 引擎已内联可用（window.jQuery 就位、无脚本错误）；
 //   3. png 处理跑通：构建 PrintTemplate、getHtml 产出含 .hiprint-printPaper 的 DOM、
 //      计算出有效 rect 并回送 capturePage（IPC 契约不变）；
 //   4. 文本与条码/二维码均渲染出内容（验证移除 window 全局后插件内置依赖仍能出码）。
+//   5. 非法模板会经 renderError 回传，不会只弹框后把主进程的单并发队列卡死。
 // 同时把渲染结果截图保存到 .investigations/verify-render-esm.png 供人工核对。
 // 运行：npx electron tools/repro/runtime/render-window-esm-smoke.js
 // 约定：stdout 打印 SMOKE_RESULT <json>，failed=false 且退出码 0 表示通过。
@@ -117,13 +120,15 @@ app.whenReady().then(async () => {
   });
 
   const result = { steps: [], consoleErrors: [] };
+  let expectingTemplateError = false;
+  let resolveExpectedTemplateErrorDialog = null;
 
   win.webContents.on("did-fail-load", (_e, code, desc, url) => {
     result.failed = true;
     result.steps.push({ step: "did-fail-load", code, desc, url });
   });
-  win.webContents.on("console-message", (_e, level, message) => {
-    if (level >= 3) result.consoleErrors.push(message);
+  win.webContents.on("console-message", (event) => {
+    if (event.level >= 3) result.consoleErrors.push(event.message);
   });
 
   // 渲染页经 preload 把 capturePage 转发到主进程；收到即说明 png 链路跑通。
@@ -132,8 +137,16 @@ app.whenReady().then(async () => {
   });
   // 渲染页若报模板/插件错误会发 showMessageBox。
   ipcMain.on("showMessageBox", (_event, data) => {
-    result.failed = true;
-    result.steps.push({ step: "showMessageBox", box: data });
+    if (
+      expectingTemplateError &&
+      ["打印模板渲染错误", "模板格式错误"].includes(data.title)
+    ) {
+      result.steps.push({ step: "expected-template-error-dialog" });
+      resolveExpectedTemplateErrorDialog?.();
+    } else {
+      result.failed = true;
+      result.steps.push({ step: "showMessageBox", box: data });
+    }
   });
 
   try {
@@ -148,6 +161,8 @@ app.whenReady().then(async () => {
       hasBridge: typeof window.hiprintRender === 'object' && window.hiprintRender !== null,
       hasJQuery: typeof window.jQuery === 'function',
       hasRuntimeScript: !!document.querySelector('script[src*="vue3-print.runtime"]'),
+      hasBwipRuntime: typeof window.bwipjs?.toSVG === 'function',
+      hasBwipVendorScript: !!document.querySelector('script[data-hiprint-vendor="bwip-js"]'),
     }))()`);
     result.pre = pre;
     if (pre.origin !== "app://bundle") {
@@ -162,6 +177,56 @@ app.whenReady().then(async () => {
       result.failed = true;
       result.steps.push({ step: "external-runtime-script-present" });
     }
+    if (!pre.hasBwipRuntime || !pre.hasBwipVendorScript) {
+      result.failed = true;
+      result.steps.push({ step: "bwip-vendor-runtime-missing", pre });
+    }
+
+    const renderErrors = [];
+    for (const renderType of ["png", "pdf", "print"]) {
+      const taskId = `expected-render-error-${renderType}`;
+      const renderErrorPromise = new Promise((resolve) => {
+        ipcMain.once("renderError", (_event, data) => resolve(data));
+      });
+      const templateErrorDialogPromise = new Promise((resolve) => {
+        resolveExpectedTemplateErrorDialog = resolve;
+      });
+      expectingTemplateError = true;
+      win.webContents.send(renderType, {
+        clientType: "local",
+        socketId: "smoke",
+        taskId,
+        template: "{",
+        data: TEST_DATA,
+      });
+      const [renderError] = await Promise.race([
+        Promise.all([renderErrorPromise, templateErrorDialogPromise]),
+        new Promise((_resolve, reject) =>
+          setTimeout(
+            () =>
+              reject(
+                new Error(`${renderType} renderError 或错误提示回传超时`),
+              ),
+            3000,
+          ),
+        ),
+      ]);
+      expectingTemplateError = false;
+      resolveExpectedTemplateErrorDialog = null;
+      renderErrors.push(renderError);
+      if (
+        renderError.taskId !== taskId ||
+        renderError.renderType !== renderType ||
+        typeof renderError.errorMessage !== "string"
+      ) {
+        result.failed = true;
+        result.steps.push({
+          step: "invalid-render-error-payload",
+          renderError,
+        });
+      }
+    }
+    result.renderErrors = renderErrors;
 
     // 下发 png（与主进程 render.js 一致：data.template + data.data）。
     win.webContents.send("png", {
@@ -219,7 +284,7 @@ app.whenReady().then(async () => {
       result.failed = true;
       result.steps.push({ step: "text-not-rendered" });
     }
-    if (!(dom.codeNodeCount >= 1)) {
+    if (!(dom.codeNodeCount >= 2)) {
       result.failed = true;
       result.steps.push({
         step: "barcode-not-rendered",

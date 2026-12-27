@@ -1,137 +1,127 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { requireBridge } from '@/shared/bridge'
 import ConfirmDialog from '@/shared/ConfirmDialog.vue'
-import {
-  buildSoftwareLogDisplayLines,
-  formatSoftwareLogFooterCount,
-  formatSoftwareLogFooterSource,
-  type SoftwareLogDisplayLine,
-} from './software-log-view-model'
+import { useConsoleLogLifecycle } from '../useConsoleLogLifecycle'
+import { formatSoftwareLogFooterSource, positionSoftwareLogViewport, splitSoftwareLogText } from './software-log-view-model'
 
-// 软件日志是一个轻量日志查看器：日期下拉 + 级别下拉 + 搜索框 + 两个图标按钮。
-// 这些都是原生控件等价物，故本窗口刻意不引入 element-plus —— 否则仅 el-select 一个组件
-// 就会拖进 Popper/Tooltip/FocusTrap/Tag 整套浮层机器（实测 ~244KB JS），渲染进程要
-// compile+execute 这套机器才触发 dom-ready，造成托盘打开白屏近 1s。改用原生 <select>/
-// <input>/<button> + 内联 SVG 后，包体只剩 Vue+应用（见
-// .investigations/2026-06-17-log-window-dom-ready-full-element-plus.md 第 11 节）。
-
-// Electron preload 桥接（src/preload/console.js，合并桥）。缺失即在窗口初始化期抛错（说明未经正确 preload 加载）。
 const ipc = requireBridge(window.hiprintSoftwareLog, 'hiprintSoftwareLog', 'preload/console.js')
-
-const dates = ref<string[]>([])
-const currentDate = ref('')
-const levelFilter = ref('')
-const keyword = ref('')
-const lines = ref<HiprintSoftwareLogLine[]>([])
-const sourceDay = ref('')
-const truncated = ref(false)
-const consoleEl = ref<HTMLElement | null>(null)
-const clearConfirmVisible = ref(false)
-
-const filteredLines = computed<SoftwareLogDisplayLine[]>(() =>
-  buildSoftwareLogDisplayLines(lines.value, levelFilter.value, keyword.value),
-)
-
+const dates = ref<string[]>([]), currentDate = ref(''), levelFilter = ref(''), keyword = ref('')
+const lines = ref<HiprintSoftwareLogLine[]>([]), sourceDay = ref(''), appliedKeyword = ref(''), appliedLevel = ref('')
+const loading = ref(true), clearing = ref(false), readError = ref(''), actionError = ref(''), receipt = ref('')
+const page = ref(1), pageSize = 100, total = ref(0), matched = ref(0)
+let snapshotId: number | undefined, manualDate = false, debounce: ReturnType<typeof setTimeout> | undefined
+const pageCount = computed(() => Math.max(1, Math.ceil(matched.value / pageSize)))
+const consoleEl = ref<HTMLElement | null>(null), clearConfirmVisible = ref(false)
+const display = computed(() => lines.value.map(row => ({ ...row, parts: splitSoftwareLogText(row.msg, appliedKeyword.value) })))
 const footerSource = computed(() => formatSoftwareLogFooterSource(sourceDay.value))
+const lifecycle = useConsoleLogLifecycle(refresh)
 
-const footerCount = computed(() => {
-  return formatSoftwareLogFooterCount(filteredLines.value.length, lines.value.length)
-})
-
-function scrollToBottom(): void {
-  const el = consoleEl.value
-  if (el) {
-    el.scrollTop = el.scrollHeight
+function resetData() {
+  lines.value = []; sourceDay.value = ''; appliedKeyword.value = ''; appliedLevel.value = ''
+  total.value = 0; matched.value = 0; page.value = 1; snapshotId = undefined
+}
+function failureReason(e: unknown): string {
+  const msg = String(e instanceof Error ? e.message : e)
+  if (/SQLITE_BUSY|SQLITE_LOCKED|database is locked/i.test(msg)) return '数据库正忙，请重试。'
+  if (/SQLITE_READONLY|readonly/i.test(msg)) return '数据库为只读，请检查写入权限。'
+  if (/no such table|no such column|SQLITE_CORRUPT|SQLITE_NOTADB/i.test(msg)) return '数据库结构异常，请检查数据库。'
+  return '请检查数据库后重试。'
+}
+function stopDelay() { if (debounce !== undefined) { clearTimeout(debounce); debounce = undefined } }
+async function read(date: string, wanted: number, anchor: number | undefined, current: () => boolean) {
+  if (!current()) return
+  if (!date) { resetData(); loading.value = false; return }
+  const k = keyword.value, level = levelFilter.value
+  const result = await ipc.read(date, { page: wanted, pageSize, keyword: k, level, snapshotId: anchor })
+  if (!current()) return
+  if (result?.file !== date || !Array.isArray(result.lines) ||
+      !Number.isSafeInteger(result.total) || !Number.isSafeInteger(result.matched) ||
+      !Number.isSafeInteger(result.snapshotId) || result.snapshotId < 0 ||
+      result.pageSize !== pageSize || !Number.isSafeInteger(result.page) || result.page < 1 ||
+      result.matched < 0 || result.total < result.matched ||
+      result.page > Math.max(1,Math.ceil(result.matched/pageSize)) ||
+      result.lines.length !== Math.min(pageSize,Math.max(0,result.matched-(result.page-1)*pageSize)) ||
+      result.lines.some(r => !r || !Number.isSafeInteger(r.id) || typeof r.ts !== 'string' ||
+        typeof r.level !== 'string' || typeof r.msg !== 'string')) throw new Error('软件日志回执无效')
+  lines.value = result.lines; sourceDay.value = date; appliedKeyword.value = k; appliedLevel.value = level
+  page.value = result.page; matched.value = result.matched; total.value = result.total; snapshotId = result.snapshotId
+  loading.value = false
+  await nextTick()
+  if (current() && consoleEl.value) {
+    positionSoftwareLogViewport(consoleEl.value, k, !level && date === dates.value[0] && result.page === 1)
   }
 }
-
-async function loadDate(date: string): Promise<void> {
-  if (!date) {
-    lines.value = []
-    sourceDay.value = ''
-    truncated.value = false
-    return
-  }
-  try {
-    const res = await ipc.read(date)
-    const safe = res || ({} as HiprintSoftwareLogPayload)
-    lines.value = Array.isArray(safe.lines) ? safe.lines : []
-    sourceDay.value = safe.file || date
-    truncated.value = !!safe.truncated
-    nextTick(scrollToBottom)
-  } catch {
-    lines.value = []
-    sourceDay.value = ''
-    truncated.value = false
-  }
+function failRead(current: () => boolean, e: unknown) {
+  if (!current()) return
+  resetData(); loading.value = false; readError.value = '读取软件日志失败：' + failureReason(e)
 }
-
-async function refresh(): Promise<void> {
-  // 重新列出日期，保留当前选中（若仍存在），并重新读取
-  try {
-    const list = await ipc.listDates()
-    dates.value = Array.isArray(list) ? list : []
-  } catch {
-    dates.value = []
-  }
-  if (currentDate.value && dates.value.indexOf(currentDate.value) === -1) {
-    currentDate.value = dates.value[0] || ''
-  } else if (!currentDate.value && dates.value.length) {
-    currentDate.value = dates.value[0]
-  }
-  await loadDate(currentDate.value)
+async function loadDate(date: string, wanted = 1, anchor?: number) {
+  if (clearing.value) return
+  stopDelay(); const current = lifecycle.begin(); loading.value = true; readError.value = ''
+  try { await read(date, wanted, anchor, current) } catch (e) { failRead(current, e) }
 }
-
-function openFolder(): void {
-  ipc.openFolder()
+function chooseDate() { manualDate = true; void loadDate(currentDate.value) }
+function searchSoon() {
+  if (clearing.value) return
+  stopDelay(); lifecycle.invalidate(); readError.value = ''; loading.value = true
+  debounce = setTimeout(() => { debounce = undefined; void loadDate(currentDate.value) }, 180)
 }
-
-function clearLogs(): void {
-  clearConfirmVisible.value = true
-}
-
-// 清空全部软件日志（DELETE FROM software_logs），与「打印记录·清空」语义一致。
-// 清空后重新列出日期并刷新视图（日期列表多半为空 → 视图回到「暂无日志记录」）。
-async function confirmClear(): Promise<void> {
-  clearConfirmVisible.value = false
-  try {
-    await ipc.clear()
-  } catch {
-    // 清空失败静默忽略：不阻断 UI，下次刷新会反映真实状态。
-  }
-  currentDate.value = ''
-  await refresh()
-}
-
-onMounted(async () => {
+async function refresh() {
+  if (clearing.value) return
+  stopDelay(); const current = lifecycle.begin(); loading.value = true; readError.value = ''
   try {
     const list = await ipc.listDates()
-    dates.value = Array.isArray(list) ? list : []
-    if (dates.value.length) {
-      currentDate.value = dates.value[0]
-      await loadDate(currentDate.value)
-    }
-  } catch {
-    dates.value = []
+    if (!current()) return
+    if (!Array.isArray(list) || list.some(x => typeof x !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(x))) throw new Error('日期列表回执无效')
+    dates.value = list
+    const previous = currentDate.value
+    if (!manualDate || !list.includes(previous)) currentDate.value = list[0] || ''
+    if (!list.includes(previous)) manualDate = false
+    const samePage = previous === currentDate.value && appliedKeyword.value === keyword.value && appliedLevel.value === levelFilter.value
+    await read(currentDate.value, samePage ? page.value : 1, undefined, current)
+  } catch (e) { failRead(current, e) }
+}
+function openFolder() { ipc.openFolder() }
+function clearLogs() {
+  if (clearing.value) return
+  actionError.value = ''; receipt.value = ''; clearConfirmVisible.value = true
+}
+async function confirmClear() {
+  if (clearing.value || !clearConfirmVisible.value) return
+  stopDelay(); const current = lifecycle.begin()
+  const interruptedRead = loading.value
+  clearing.value = true; actionError.value = ''
+  try {
+    const res = await ipc.clear()
+    if (!current()) return
+    if (res?.success !== true || !Number.isSafeInteger(res.deleted) || res.deleted < 0) throw new Error('删除回执无效')
+    receipt.value = '已清空 ' + res.deleted.toLocaleString() + ' 行软件日志。'
+    clearing.value = false; clearConfirmVisible.value = false
+    resetData(); currentDate.value = ''; manualDate = false; await refresh()
+  } catch (e) {
+    if (!current()) return
+    clearing.value = false; clearConfirmVisible.value = false
+    actionError.value = '清空软件日志失败：' + failureReason(e)
+    // Re-read an interrupted filter/date rather than show a previous day under new controls.
+    if (interruptedRead) await refresh()
   }
-})
+}
+onMounted(refresh)
+onBeforeUnmount(stopDelay)
 </script>
 
 <template>
   <div class="cv-software-log">
-    <div class="topbar">
-      <span class="brand">
-        <span class="brand-logo"><i></i><i></i><i></i></span>
-        软件日志
-      </span>
+    <h1 class="brand page-title">软件日志 <small class="retention-note" title="滚动保留最近24小时；单条最多64 KiB、最多100,000行，达到容量时先清理最早记录">最多保留 24 小时 · 16 MiB</small></h1>
+    <div class="topbar panel">
 
-      <select class="sl-ctrl sl-date" v-model="currentDate" @change="loadDate(currentDate)">
+      <select aria-label="日志日期" class="sl-ctrl sl-date" v-model="currentDate" :disabled="clearing" @change="chooseDate">
         <option v-if="!dates.length" value="" disabled>暂无日志</option>
         <option v-for="d in dates" :key="d" :value="d">{{ d }}</option>
       </select>
 
-      <select class="sl-ctrl sl-level" v-model="levelFilter">
+      <select aria-label="日志级别" class="sl-ctrl sl-level" v-model="levelFilter" :disabled="clearing" @change="loadDate(currentDate)">
         <option value="">全部级别</option>
         <option value="info">INFO</option>
         <option value="warn">WARN</option>
@@ -146,15 +136,15 @@ onMounted(async () => {
             d="m795.904 750.72 124.992 124.928a32 32 0 0 1-45.248 45.248L750.656 795.904a416 416 0 1 1 45.248-45.248zM480 832a352 352 0 1 0 0-704 352 352 0 0 0 0 704"
           />
         </svg>
-        <input v-model="keyword" type="text" placeholder="搜索关键字" />
-        <button v-if="keyword" class="sl-search-clear" type="button" title="清除" @click="keyword = ''">
+        <input v-model="keyword" type="text" maxlength="1024" aria-label="搜索整日软件日志" placeholder="搜索整日关键字" :disabled="clearing" @input="searchSoon" @keydown.enter="loadDate(currentDate)" />
+        <button v-if="keyword" class="sl-search-clear" type="button" title="清除" :disabled="clearing" @click="keyword = ''; loadDate(currentDate)">
           &times;
         </button>
       </div>
 
       <span class="spacer"></span>
 
-      <button class="sl-icon-btn" type="button" title="刷新" @click="refresh">
+      <button class="sl-icon-btn" type="button" title="刷新" :disabled="clearing" @click="refresh">
         <svg class="sl-ic" viewBox="0 0 1024 1024" aria-hidden="true">
           <path
             fill="currentColor"
@@ -170,7 +160,7 @@ onMounted(async () => {
           />
         </svg>
       </button>
-      <button class="sl-icon-btn sl-danger" type="button" title="清空软件日志" @click="clearLogs">
+      <button class="sl-icon-btn sl-danger" type="button" title="清空软件日志" :disabled="clearing" @click="clearLogs">
         <svg class="sl-ic" viewBox="0 0 1024 1024" aria-hidden="true">
           <path
             fill="currentColor"
@@ -182,37 +172,40 @@ onMounted(async () => {
 
     <ConfirmDialog
       :visible="clearConfirmVisible"
-      message="确定要清空全部软件日志吗？"
+      title="清空全部软件日志" confirm-text="删除全部" destructive
+      message="确定清空全部日期、全部级别的软件日志吗？当前筛选不限制删除范围，此操作不可恢复。" :busy="clearing"
       @confirm="confirmClear"
       @cancel="clearConfirmVisible = false"
     />
 
+    <div v-if="actionError" class="sl-notice sl-failure" role="alert">
+      {{ actionError }} <button type="button" @click="clearLogs">重试清空</button>
+    </div>
+    <div v-else-if="receipt" class="sl-notice" role="status">{{ receipt }}</div>
     <div class="console-wrap">
-      <div class="console" ref="consoleEl">
-        <template v-if="filteredLines.length">
-          <div
-            v-for="(line, idx) in filteredLines"
-            :key="idx"
-            class="log-row"
-            :class="'row-' + line.level"
-          >
-            <span class="log-ts" v-if="line.ts">{{ line.ts }}</span>
+      <div ref="consoleEl" class="console" :aria-busy="loading">
+        <div v-if="loading" class="empty" role="status">正在读取软件日志…</div>
+        <div v-else-if="readError" class="empty sl-failure" role="alert">
+          {{ readError }} <button type="button" @click="refresh">重试读取</button>
+        </div>
+        <template v-else-if="display.length">
+          <div v-for="line in display" :key="line.id" class="log-row" :class="'row-' + line.level">
+            <span v-if="line.ts" class="log-ts">{{ line.ts }}</span>
             <span class="log-level" :class="'level-' + line.level">{{ line.level }}</span>
-            <span class="log-msg" v-html="line.html"></span>
+            <span class="log-msg"><template v-for="(part, i) in line.parts" :key="i"><mark v-if="part.match" class="hl">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span>
           </div>
         </template>
-        <div v-else class="empty">
-          {{ currentDate ? '没有匹配的日志记录' : '暂无日志记录' }}
-        </div>
+        <div v-else class="empty">{{ total ? '没有匹配的日志记录' : '暂无日志记录' }}</div>
       </div>
     </div>
-
     <div class="footer">
       <span>{{ footerSource }}</span>
-      <span>
-        {{ footerCount }}
-        <span v-if="truncated" class="truncated">· 已截断（仅显示末尾部分）</span>
-      </span>
+      <div v-if="!loading && !readError && sourceDay" class="sl-pages">
+        <span>本页 {{ lines.length.toLocaleString() }} · 命中 {{ matched.toLocaleString() }} · 当日 {{ total.toLocaleString() }} 行</span>
+        <button type="button" :disabled="clearing || page === 1" @click="loadDate(currentDate, page - 1, snapshotId)">较新</button>
+        <span>{{ page }} / {{ pageCount }}</span>
+        <button type="button" :disabled="clearing || page >= pageCount" @click="loadDate(currentDate, page + 1, snapshotId)">较早</button>
+      </div>
     </div>
   </div>
 </template>
@@ -232,69 +225,26 @@ onMounted(async () => {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 0 16px;
-  height: 52px;
-  background: var(--sl-card);
-  border-bottom: 1px solid var(--sl-border);
-  flex: 0 0 auto;
+  padding: 12px 16px;
+  flex-wrap: wrap;
 }
-
-.cv-software-log .brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-weight: 700;
-  font-size: 15px;
-  color: var(--sl-text);
-  margin-right: 4px;
-}
-
-.cv-software-log .brand-logo {
-  width: 26px;
-  height: 26px;
-  border-radius: var(--sl-radius-ctrl);
-  background: var(--sl-brand-grad);
-  display: inline-flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 2.5px;
-  padding: 0 6px;
-  box-sizing: border-box;
-}
-
-.cv-software-log .brand-logo i {
-  display: block;
-  height: 1.6px;
-  border-radius: 1px;
-  background: #ffffff;
-}
-.cv-software-log .brand-logo i:nth-child(1) {
-  width: 100%;
-}
-.cv-software-log .brand-logo i:nth-child(2) {
-  width: 100%;
-}
-.cv-software-log .brand-logo i:nth-child(3) {
-  width: 60%;
-}
-
 .cv-software-log .topbar .spacer {
   flex: 1 1 auto;
 }
 
 /* ---- 原生控件统一外观（替代 element-plus el-select / el-input / el-button） ---- */
 .cv-software-log .sl-ctrl {
-  height: 30px;
+  height: var(--control-height);
   box-sizing: border-box;
   padding: 0 28px 0 10px;
   border: none;
   border-radius: var(--sl-radius-ctrl);
-  background-color: var(--sl-page);
-  box-shadow: 0 0 0 1px var(--sl-border) inset;
+  background-color: var(--c-card);
+  box-shadow: var(--control-ring);
   color: var(--sl-text);
   font-family: var(--sl-font);
   font-size: 13px;
-  line-height: 30px;
+  line-height: var(--control-height);
   cursor: pointer;
   appearance: none;
   -webkit-appearance: none;
@@ -326,12 +276,12 @@ onMounted(async () => {
   align-items: center;
   gap: 6px;
   width: 200px;
-  height: 30px;
+  height: var(--control-height);
   box-sizing: border-box;
   padding: 0 8px 0 10px;
   border-radius: var(--sl-radius-ctrl);
-  background-color: var(--sl-page);
-  box-shadow: 0 0 0 1px var(--sl-border) inset;
+  background-color: var(--c-card);
+  box-shadow: var(--control-ring);
   transition: box-shadow 0.15s ease;
 }
 
@@ -388,8 +338,8 @@ onMounted(async () => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
+  width: var(--control-height);
+  height: var(--control-height);
   padding: 0;
   border-radius: var(--sl-radius-ctrl);
   border: 1px solid var(--sl-border);
@@ -423,7 +373,7 @@ onMounted(async () => {
 .cv-software-log .console-wrap {
   flex: 1 1 auto;
   min-height: 0;
-  padding: 16px 16px 0;
+  padding: 14px 0 0;
   box-sizing: border-box;
 }
 
@@ -431,7 +381,7 @@ onMounted(async () => {
   height: 100%;
   box-sizing: border-box;
   overflow: auto;
-  background: var(--sl-console);
+  background: var(--c-card);
   border: 1px solid #ebeef5;
   border-radius: var(--sl-radius-card);
   box-shadow: var(--sl-shadow);
@@ -542,4 +492,18 @@ onMounted(async () => {
 .cv-software-log .footer .truncated {
   color: var(--sl-warn);
 }
+.cv-software-log .sl-pages, .cv-software-log .sl-notice, .cv-software-log .empty { gap: 8px; }
+.cv-software-log .sl-pages { display: flex; align-items: center; flex-wrap: wrap; }
+.cv-software-log .sl-notice { display: flex; align-items: center; padding: 5px 12px; }
+.cv-software-log .sl-failure { color: var(--sl-error); }
+.cv-software-log .sl-pages button, .cv-software-log .sl-failure button {
+  background: var(--c-card); border: 1px solid var(--sl-border); border-radius: var(--sl-radius-ctrl);
+  padding: 2px 8px; min-height: 24px; color: var(--sl-text); cursor: pointer;
+}
+.cv-software-log button:disabled { opacity: .55; cursor: default; }
+.cv-software-log .sl-pages button:focus-visible, .cv-software-log .sl-failure button:focus-visible {
+  outline: 2px solid var(--sl-brand); outline-offset: 1px;
+}
+.cv-software-log .log-msg { min-width: 0; overflow-wrap: anywhere; user-select: text; }
+.retention-note { margin-left: 8px; color: var(--c-text-3); font-size: 11px; font-weight: 400; }
 </style>

@@ -1,7 +1,9 @@
 "use strict";
+// Use node tools/repro/runtime/log-fixture-launch.js; refuse installed data/profile.
+const {s: fixture} = require("./log-fixture-electron")();
 
 // 打点日志窗口打开链路，区分慢在 SQLite、app:// HTML 加载、Vue 挂载，还是 loading overlay 移除。
-// 默认读取当前用户安装态数据库：%APPDATA%/electron-hiprint/database.sqlite。
+// Fail closed: only a freshly generated marker-verified synthetic DB is allowed.
 // 运行：npx electron tools/repro/runtime/log-window-performance-check.js
 // 输出：PERF_RESULT <json>，failed=false 表示页面和 overlay 都正常完成。
 
@@ -23,11 +25,7 @@ const { attachLoadingView } = require(path.join(REPO_ROOT, "src/loading-view"));
 
 registerAssetSchemeAsPrivileged();
 
-const dbPath = process.env.HIPRINT_PERF_DB || path.join(
-  process.env.APPDATA || "",
-  "electron-hiprint",
-  "database.sqlite",
-);
+const dbPath = fixture.ensure(process.env.HIPRINT_PERF_DB);
 
 function now() {
   return Date.now();
@@ -74,7 +72,7 @@ function installCommonIpc() {
 }
 
 function installDbIpc(result, db) {
-  ipcMain.on("request-logs", async (event, payload) => {
+  ipcMain.handle("print-log:query", async (_event, payload) => {
     const page = payload && payload.page ? payload.page : {};
     const limit = Number(page.pageSize) || 20;
     const offset = ((Number(page.currentPage) || 1) - 1) * limit;
@@ -86,10 +84,10 @@ function installDbIpc(result, db) {
     const total = await dbAll(db, "SELECT COUNT(*) AS total FROM print_logs");
     result.sql.printRows = rows.ms;
     result.sql.printCount = total.ms;
-    event.sender.send("print-logs", {
+    return {ok:true,currentPage:1,
       rows: rows.rows,
       total: Number(total.rows[0] && total.rows[0].total) || 0,
-    });
+    };
   });
 
   ipcMain.handle("software-log:list-dates", async () => {
@@ -102,24 +100,10 @@ function installDbIpc(result, db) {
     return query.rows.map((row) => row.day).filter(Boolean);
   });
 
-  ipcMain.handle("software-log:read", async (_event, date) => {
-    const query = await dbAll(
-      db,
-      "SELECT ts, level, msg FROM software_logs WHERE day = ? ORDER BY id DESC LIMIT 2001",
-      [String(date || "")],
-    );
-    result.sql.softwareRead = query.ms;
-    if (query.err) result.sql.softwareReadError = query.err;
-    const rows = query.rows.slice(0, 2000).reverse();
-    return {
-      file: String(date || ""),
-      truncated: query.rows.length > 2000,
-      lines: rows.map((row) => ({
-        ts: row.ts || "",
-        level: row.level || "info",
-        msg: row.msg || "",
-      })),
-    };
+  ipcMain.handle("software-log:read", async (_event, date, options) => {
+    const start = now();
+    try { return await require("../../../src/software-log-store").readLog(date, options); }
+    finally { result.sql.softwareRead = elapsed(start); }
   });
 }
 
@@ -244,7 +228,13 @@ killTimer.unref && killTimer.unref();
 app.whenReady().then(async () => {
   registerAssetProtocol();
   const result = { dbPath, sql: {}, windows: [] };
-  const db = new sqlite3.Database(dbPath);
+  const db=require("./log-fixture-sandbox").loadIsolatedDb(path.join(REPO_ROOT,"tools/database.js"),require("electron"),fixture);
+  await db.whenReady(); await db.whenSoftwareReady();
+  const {run}=require("./log-fixture-business");
+  // Use fresh data inside 24h and below active quotas; no retention-policy stub here.
+  const day=require("dayjs"),now=Date.now(),time=day(now).utc?new Date(now).toISOString().slice(0,19).replace("T"," "):new Date(now).toISOString().slice(0,19).replace("T"," ");
+  await run(db,"WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000) INSERT INTO print_logs(timestamp,retention_ms,clientType,printer,templateId,data,status,pageNum,rePrintAble) SELECT ?,?,'local','fixture','fixture','{}','success',1,0 FROM n",[time,now]);
+  await run(db,"WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000) INSERT INTO software_logs(day,ts,level,msg,retention_ms) SELECT ?,?,'info','fixture',? FROM n",[day(now).format("YYYY-MM-DD"),day(now).format("YYYY-MM-DD HH:mm:ss.SSS"),now]);
   installCommonIpc();
   installDbIpc(result, db);
 

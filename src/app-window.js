@@ -6,6 +6,7 @@ const { attachLoadingView } = require("./loading-view");
 
 let appWindow = null;
 let reallyClose = false;
+const pendingNavigation = new WeakMap();
 
 function buildWindow() {
   const windowOptions = {
@@ -61,17 +62,26 @@ async function prewarmConsole() {
 
 async function showConsole(route) {
   const win = ensureWindow();
-  if (!win.isVisible()) win.show();
+  const reopened = !win.isVisible();
+  if (reopened) win.show();
   win.focus();
-  const target = route || "/status";
-  // 渲染端就绪后再发导航，避免早于 router 挂载
-  if (win.webContents.isLoading()) {
-    win.webContents.once("did-finish-load", () =>
-      win.webContents.send("console:navigate", target),
-    );
-  } else {
+  const target = { route: route || "/status", reopened };
+  if (!win.webContents.isLoading()) {
     win.webContents.send("console:navigate", target);
+    return;
   }
+  // A prewarmed/loading renderer needs only the latest requested destination.
+  const pending = pendingNavigation.get(win);
+  if (pending) {
+    pendingNavigation.set(win, { ...target, reopened: reopened || pending.reopened });
+    return;
+  }
+  pendingNavigation.set(win, target);
+  win.webContents.once("did-finish-load", () => {
+    const latest = pendingNavigation.get(win);
+    pendingNavigation.delete(win);
+    if (latest && !win.isDestroyed()) win.webContents.send("console:navigate", latest);
+  });
 }
 
 function destroyConsole() {

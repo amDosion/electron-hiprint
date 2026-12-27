@@ -1,8 +1,8 @@
 // render 窗口运行时垫片：移植自旧 assets/render.html 的内联 shim。
 //
 // 必须在导入 @amdosion/vue3-print 之前求值——本模块在 render/main.ts 中作为第一条
-// import 出现，ESM 按 import 顺序深度优先求值，故插件求值期 window 上的 jQuery 已就位
-// （render 自身 DOM 代码用 $；与旧 render.html 先加载 jquery 的行为一致）。
+// import 出现，ESM 按 import 顺序深度优先求值，故插件求值期 window 上的 jQuery 已就位，
+// 与旧 render.html 先加载 jquery 的行为一致。
 //
 // 注：旧页面还经 <script src> 注入 nzh/bwip-js/jsbarcode 全局，那是为喂给「外置依赖的
 // 浏览器 IIFE runtime.js」。改为 ESM 后插件自带并经 import 解析这些依赖，不再读 window
